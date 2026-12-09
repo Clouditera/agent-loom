@@ -270,9 +270,12 @@ export interface SummarySpec {
   maxTokens?: number;
   /** 同会话 + 同任务 + 同 range + 同提示词 的旧摘要直接复用（默认 true） */
   reuse?: boolean;
+  /** 允许对仍在运行中的任务按当前已落盘条目做即时快照摘要（按当前叶子条目隔离缓存，不污染终态摘要） */
+  allowRunning?: boolean;
 }
 
 export type TakeMode = "raw" | "digest" | "skip";
+export type RunningTaskPolicy = "snapshot" | "wait" | "error";
 
 export interface InheritPlan {
   /** 没单独指定的任务用它；默认 "raw" */
@@ -281,6 +284,8 @@ export interface InheritPlan {
   tasks?: Record<string, TakeMode>;
   /** 失败的任务也带上（默认 false） */
   includeFailed?: boolean;
+  /** 命中仍在运行中的任务时的策略：snapshot（即时快照）| wait（等任务结束）| error（报错）；默认显式指定的任务走 snapshot，其余跳过 */
+  onRunning?: RunningTaskPolicy;
   /** digest 模式用的摘要参数 */
   digest?: SummarySpec;
 }

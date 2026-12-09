@@ -32,7 +32,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { ArtifactStore } from "./artifacts.ts";
 import { CYCLE_TYPE, DIGEST_TYPE, cycleData, DEFAULT_SUMMARY_PROMPT, serializeSegment, type CycleData, type EntryLike } from "./serialize.ts";
-import type { AgentRole, ArtifactSource, AssetPath, ContextAsset, Digest, ForkOptions, InheritPlan, PiAgentOptions, PiResourceOptions, RunEvent, SummarySpec, TakeMode, TaskView, ThinkingLevel } from "./types.ts";
+import type { AgentRole, ArtifactSource, AssetPath, ContextAsset, Digest, ForkOptions, InheritPlan, PiAgentOptions, PiResourceOptions, RunEvent, RunningTaskPolicy, SummarySpec, TakeMode, TaskView, ThinkingLevel } from "./types.ts";
 import { ArtifactError } from "./types.ts";
 import { clip, hashText, Mutex, sha256 } from "./util.ts";
 
@@ -153,11 +153,17 @@ export class Session {
     const ids = [taskIds].flat();
     if (ids.length === 0) throw new Error("digest：至少给一个任务编号");
     const views = this.requireTasks(ids);
-    for (const v of views) if (v.status === "running") throw new Error(`digest：任务 ${v.taskId} 还在跑`);
+    const hasRunning = views.some((v) => v.status === "running");
+    if (hasRunning && !spec.allowRunning) {
+      const running = views.find((v) => v.status === "running")!;
+      throw new Error(`digest：任务 ${running.taskId} 还在跑`);
+    }
+    const segments = ids.map((tid) => this.segment(tid));
+    const snapshotLeaf = hasRunning ? (segments.at(-1)?.at(-1)?.id ?? "") : "";
     const range = spec.range ?? "process+output";
     const prompt = spec.prompt ?? DEFAULT_SUMMARY_PROMPT;
     const promptHash = hashText(prompt);
-    const id = `digest:${this.name}:${hashText(`${ids.join(",")}|${range}|${promptHash}`)}`;
+    const id = `digest:${this.name}:${hashText(`${ids.join(",")}|${range}|${promptHash}${snapshotLeaf ? `|snap:${snapshotLeaf}` : ""}`)}`;
 
     const cached = this.host.artifacts.get(id);
     if (cached && spec.reuse !== false) {
@@ -165,7 +171,7 @@ export class Session {
       return toDigest(cached.fields);
     }
 
-    const history = ids.map((tid) => serializeSegment(this.segment(tid), range)).filter(Boolean).join("\n\n---\n\n");
+    const history = segments.map((seg) => serializeSegment(seg, range)).filter(Boolean).join("\n\n---\n\n");
     const text = await this.host.summarize(
       `以下是要摘要的会话历史（任务 ${ids.join(", ")}）：\n\n${history || "（这段没有可摘要的内容）"}`,
       { ...spec, prompt },
@@ -225,22 +231,42 @@ export class Session {
       for (const tid of Object.keys(plan.tasks ?? {})) {
         if (!known.has(tid)) throw new Error(`fork：继承方案里的任务 ${tid} 不在会话 ${this.name} 上`);
       }
+      const modeOf = (v: TaskView): TakeMode => plan.tasks?.[v.taskId] ?? plan.default ?? "raw";
+      if (plan.onRunning === "wait" && views.some((v) => v.status === "running" && modeOf(v) !== "skip")) {
+        const release = await this.lock.lock();
+        release();
+        views = this.tasks();
+        if (opts.upTo) {
+          const i = views.findIndex((v) => v.taskId === opts.upTo);
+          if (i >= 0) views = views.slice(0, i + 1);
+        }
+      }
       // 相邻、同为 digest 的任务合并成一次摘要
-      const groups: Array<{ mode: TakeMode; ids: string[] }> = [];
+      const groups: Array<{ mode: TakeMode; ids: string[]; hasRunning: boolean }> = [];
       for (const v of views) {
-        if (v.status === "running") continue;
-        if (v.status !== "done" && !plan.includeFailed) continue;
-        const mode = plan.tasks?.[v.taskId] ?? plan.default ?? "raw";
+        const mode = modeOf(v);
         if (mode === "skip") continue;
+        if (v.status === "running") {
+          const explicit = Boolean(plan.tasks && v.taskId in plan.tasks);
+          const effective: RunningTaskPolicy | "skip" = plan.onRunning ?? (explicit ? "snapshot" : "skip");
+          if (effective === "skip") continue;
+          if (effective === "error") throw new Error(`fork：任务 ${v.taskId} 仍在运行中，无法按 onRunning=error 继承`);
+        } else if (v.status !== "done" && !plan.includeFailed) {
+          continue;
+        }
         const last = groups.at(-1);
-        if (last && last.mode === mode) last.ids.push(v.taskId);
-        else groups.push({ mode, ids: [v.taskId] });
+        if (last && last.mode === mode) {
+          last.ids.push(v.taskId);
+          if (v.status === "running") last.hasRunning = true;
+        } else {
+          groups.push({ mode, ids: [v.taskId], hasRunning: v.status === "running" });
+        }
       }
       for (const g of groups) {
         if (g.mode === "raw") {
           for (const tid of g.ids) entries.push(...this.segment(tid).filter(isRawCopyable).map((e) => structuredClone(e)));
         } else {
-          const d = await this.digest(g.ids, plan.digest ?? {});
+          const d = await this.digest(g.ids, { ...(plan.digest ?? {}), ...(g.hasRunning ? { allowRunning: true } : {}) });
           entries.push(digestEntry(d));
         }
       }
@@ -248,7 +274,7 @@ export class Session {
     const file = this.host.createSessionFile(name, entries, this.file);
     const child = Session.open(this.host, name, opts.agent ?? this.role, file, this.name);
     this.host.registerSession(child);
-    this.host.emit({ type: "fork", parent: this.name, child: name, inherit: plan ? describePlan(plan) : "none" });
+    this.host.emit({ type: "fork", parent: this.name, child: name, inherit: plan && entries.length > 0 ? describePlan(plan) : "none" });
     return child;
   }
 
