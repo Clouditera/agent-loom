@@ -16,7 +16,7 @@ import { AgentBook } from "./agents.ts";
 import { ArtifactStore, type CreateInput, type UpdateInput } from "./artifacts.ts";
 import { acquireAll, Capacity, normalizeNeeds, PoolGate, type Permit } from "./sched.ts";
 import { DEFAULT_SUMMARY_PROMPT, type EntryLike } from "./serialize.ts";
-import { Session, writeSessionFile, type SessionHost, type TrackFiles } from "./session.ts";
+import { isValidSessionFile, Session, writeSessionFile, type SessionHost, type TrackFiles } from "./session.ts";
 import {
   RunStopped,
   SummaryFailed,
@@ -214,7 +214,8 @@ export class Run {
       emit: (e) => self.emit(e),
       summarize: (text, spec) => self.summarize(text, spec),
       findSession: (name) => self.findSession(name),
-      createSessionFile: (name, entries, parentFile) => self.createSessionFile(name, entries, parentFile),
+      reopenSession: (name, role, fallbackParent) => self.reopenSession(name, role, fallbackParent),
+      createSessionFile: (name, entries, parentFile, overwrite) => self.createSessionFile(name, entries, parentFile, overwrite),
       registerSession: (s) => self.registerSession(s),
     };
     this.writeState();
@@ -262,13 +263,12 @@ export class Run {
     return p;
   }
 
-  /** 开或复活一个会话（按名字）。同一 workdir 再启动时自动接上原会话文件 */
+  /** 开或复活一个会话（按名字）。同一 workdir 再启动时自动接上原会话文件（含崩溃遗留的未登记会话文件） */
   async session(name: string, role: AgentRole): Promise<Session> {
-    const live = this.sessions.get(name);
-    if (live) return live;
-    const meta = this.sessionMeta[name];
-    const file = meta?.file ?? this.createSessionFile(name, []);
-    const s = Session.open(this.host, name, role, file, meta?.parent);
+    const existing = this.reopenSession(name, role);
+    if (existing) return existing;
+    const file = this.createSessionFile(name, [], undefined, true);
+    const s = Session.open(this.host, name, role, file, this.sessionMeta[name]?.parent);
     this.registerSession(s);
     return s;
   }
@@ -629,18 +629,37 @@ export class Run {
     return this.sessions.get(name);
   }
 
-  private createSessionFile(name: string, entries: EntryLike[], parentFile?: string): string {
-    if (this.sessionMeta[name] || this.sessions.has(name)) throw new Error(`会话名 ${name} 已被占用`);
+  private reopenSession(name: string, role: AgentRole, fallbackParent?: string): Session | undefined {
+    const live = this.sessions.get(name);
+    if (live) return live;
+    if (!/^[\w.~-]+$/.test(name)) return undefined;
+    const meta = this.sessionMeta[name];
+    const defaultFile = join(this.workdir, "sessions", `${name}.jsonl`);
+    const existingFile = meta?.file && isValidSessionFile(meta.file)
+      ? meta.file
+      : isValidSessionFile(defaultFile)
+        ? defaultFile
+        : undefined;
+    if (!existingFile) return undefined;
+    const s = Session.open(this.host, name, role, existingFile, meta?.parent ?? fallbackParent);
+    this.registerSession(s);
+    return s;
+  }
+
+  private createSessionFile(name: string, entries: EntryLike[], parentFile?: string, overwrite = false): string {
+    if (this.sessions.has(name)) throw new Error(`会话名 ${name} 已被占用`);
+    if (!overwrite && this.sessionMeta[name]) throw new Error(`会话名 ${name} 已被占用`);
     if (!/^[\w.~-]+$/.test(name)) throw new Error(`会话名只能用字母、数字、_ . ~ -：${name}`);
     const file = join(this.workdir, "sessions", `${name}.jsonl`);
-    writeSessionFile(file, this.cwd, entries, parentFile);
+    writeSessionFile(file, this.cwd, entries, parentFile, overwrite);
     return file;
   }
 
   private registerSession(s: Session): void {
     this.sessions.set(s.name, s);
-    if (!this.sessionMeta[s.name]) {
-      this.sessionMeta[s.name] = { file: s.file, role: s.role.name, parent: s.parent, createdAt: Date.now() };
+    const prev = this.sessionMeta[s.name];
+    if (!prev || prev.file !== s.file) {
+      this.sessionMeta[s.name] = { file: s.file, role: s.role.name, parent: s.parent ?? prev?.parent, createdAt: prev?.createdAt ?? Date.now() };
       atomicWriteJSON(join(this.workdir, "sessions.json"), this.sessionMeta);
     }
     this.dirty();
