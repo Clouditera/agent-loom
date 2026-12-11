@@ -13,7 +13,7 @@
  * 并发铁律：同一会话同一时刻只有一个 Task 在写（lock）。要并发 → fork 成不同会话。
  */
 
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, renameSync } from "node:fs";
 import { relative, resolve, sep, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -57,7 +57,8 @@ export interface SessionHost {
   emit(e: RunEvent): void;
   summarize(text: string, spec: SummarySpec): Promise<string>;
   findSession(name: string): Session | undefined;
-  createSessionFile(name: string, entries: EntryLike[], parentFile?: string): string;
+  reopenSession(name: string, role: AgentRole, fallbackParent?: string): Session | undefined;
+  createSessionFile(name: string, entries: EntryLike[], parentFile?: string, overwrite?: boolean): string;
   registerSession(s: Session): void;
 }
 
@@ -215,7 +216,8 @@ export class Session {
    */
   async fork(opts: ForkOptions = {}): Promise<Session> {
     const name = opts.name ?? `${this.name}~${randomBytes(3).toString("hex")}`;
-    const existing = this.host.findSession(name);
+    const targetRole = opts.agent ?? this.role;
+    const existing = this.host.reopenSession(name, targetRole, this.name);
     if (existing) return existing;
 
     let views = this.tasks();
@@ -271,8 +273,8 @@ export class Session {
         }
       }
     }
-    const file = this.host.createSessionFile(name, entries, this.file);
-    const child = Session.open(this.host, name, opts.agent ?? this.role, file, this.name);
+    const file = this.host.createSessionFile(name, entries, this.file, true);
+    const child = Session.open(this.host, name, targetRole, file, this.name);
     this.host.registerSession(child);
     this.host.emit({ type: "fork", parent: this.name, child: name, inherit: plan && entries.length > 0 ? describePlan(plan) : "none" });
     return child;
@@ -721,9 +723,23 @@ function describePlan(p: InheritPlan): string {
   return `default=${p.default ?? "raw"}${per ? `;${per}` : ""}`;
 }
 
-/** @internal 写会话文件：头部 + 条目（重串 parentId）。给 Run.createSessionFile 用 */
-export function writeSessionFile(path: string, cwd: string, entries: EntryLike[], parentFile?: string): void {
-  if (existsSync(path)) throw new Error(`会话文件已存在：${path}`);
+/** @internal 检查磁盘上的会话文件是否包含合法的 session 头部 */
+export function isValidSessionFile(path: string): boolean {
+  if (!existsSync(path)) return false;
+  try {
+    const raw = readFileSync(path, "utf8");
+    const firstLine = raw.split("\n").find((line) => line.trim().length > 0);
+    if (!firstLine) return false;
+    const parsed = JSON.parse(firstLine) as { type?: unknown } | null;
+    return Boolean(parsed && typeof parsed === "object" && parsed.type === "session");
+  } catch {
+    return false;
+  }
+}
+
+/** @internal 写会话文件：头部 + 条目（重串 parentId），原子落盘避免中途崩溃残留半截文件。给 Run.createSessionFile 用 */
+export function writeSessionFile(path: string, cwd: string, entries: EntryLike[], parentFile?: string, overwrite = false): void {
+  if (!overwrite && existsSync(path)) throw new Error(`会话文件已存在：${path}`);
   const header: Record<string, unknown> = { type: "session", version: 3, id: randomUUID(), timestamp: new Date().toISOString(), cwd };
   if (parentFile) header.parentSession = parentFile;
   const lines = [JSON.stringify(header)];
@@ -732,5 +748,7 @@ export function writeSessionFile(path: string, cwd: string, entries: EntryLike[]
     lines.push(JSON.stringify({ ...e, parentId: parent }));
     parent = e.id;
   }
-  writeFileSync(path, `${lines.join("\n")}\n`);
+  const tmp = `${path}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+  writeFileSync(tmp, `${lines.join("\n")}\n`);
+  renameSync(tmp, path);
 }
