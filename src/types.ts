@@ -125,8 +125,8 @@ export interface AgentRole {
   tools?: string[];
   /** 额外自定义工具；和 pi.customTools 合并 */
   customTools?: ToolDefinition<any, any, any>[];
-  /** 注入 SDK 的产物工具（默认开）；可限定允许写的类型 */
-  artifactTool?: boolean | { kinds?: string[] };
+  /** 注入 SDK 的产物工具（默认开）；可限定允许写的类型与可读类型 */
+  artifactTool?: boolean | { kinds?: string[]; readKinds?: string[] };
   /** 思考强度；不填用容量上模型串里的，再不填 "medium" */
   thinking?: ThinkingLevel;
 
@@ -219,12 +219,33 @@ export interface ArtifactSource {
   item?: string;
 }
 
+/** 附件类别 */
+export type AttachmentKind = "poc" | "binary" | "screenshot" | "log" | "evidence";
+
+export interface ArtifactAttachment {
+  id: string;
+  artifactId: string;
+  name: string;
+  /** 相对 attachmentRoot 的路径，例如 attachments/<artifactId>/<name> */
+  relPath: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  kind: AttachmentKind;
+  description: string;
+  createdAt: number;
+}
+
 export interface Artifact<F extends Record<string, unknown> = Record<string, unknown>> {
   id: string;
   kind: string;
   state: string;
+  uniqueKey?: string;
+  title?: string;
+  summary?: string;
   fields: F;
   file?: FileRef;
+  attachments?: ArtifactAttachment[];
   source: ArtifactSource;
   /** 每次改动的来源都追加在这里（最多保留 50 条） */
   history: Array<{ at: number; state: string; source: ArtifactSource }>;
@@ -233,13 +254,78 @@ export interface Artifact<F extends Record<string, unknown> = Record<string, unk
   version: number;
 }
 
+export interface ArtifactSummary {
+  id: string;
+  kind: string;
+  state: string;
+  uniqueKey?: string;
+  title: string;
+  summary: string;
+  version: number;
+  attachmentCount: number;
+  createdAt: number;
+  updatedAt: number;
+  fields?: Record<string, unknown>;
+}
+
+export type DuplicatePolicy = "reject" | "return_existing" | "upsert";
+
+export interface ArtifactListOptions {
+  kind: string;
+  state?: string | string[];
+  where?: Record<string, unknown>;
+  q?: string;
+  sort?: "updated_desc" | "created_desc" | "created_asc";
+  page?: number;
+  pageSize?: number;
+}
+
+export interface ArtifactListResult {
+  total: number;
+  page: number;
+  pageSize: number;
+  hasMore: boolean;
+  items: ArtifactSummary[];
+}
+
+export interface ArtifactStatsOptions {
+  kind?: string;
+  groupBy?: string;
+  includeMetrics?: boolean;
+  allowedKinds?: ReadonlySet<string>;
+}
+
+export interface ArtifactKindStats {
+  total: number;
+  byState: Record<string, number>;
+  byGroup?: Record<string, number>;
+}
+
+export interface ArtifactStatsResult {
+  counts: Record<string, ArtifactKindStats>;
+  metrics?: Record<string, unknown>;
+}
+
+export type ArtifactMetricsProvider = (opts: { kind?: string }) => unknown;
+
 export interface ArtifactSelector {
   kind: string;
   state?: string | string[];
   where?: (a: Artifact) => boolean;
 }
 
-/** 类型约束（可选）：声明了就校验，不声明就不管 */
+export interface BeforeWriteContext {
+  op: "create" | "patch";
+  id: string;
+  kind: string;
+  state: string;
+  prevState?: string;
+  fields: Record<string, unknown>;
+  prevFields?: Record<string, unknown>;
+  source: ArtifactSource;
+}
+
+/** 类型约束与钩子（全部可选）：声明了就校验/规范化，不声明就不管 */
 export interface KindSpec {
   /** 允许的状态 */
   states?: string[];
@@ -249,6 +335,14 @@ export interface KindSpec {
   transitions?: Record<string, string[]>;
   /** 必填字段 */
   required?: string[];
+  /** 逻辑去重键：返回非空字符串时受 SQLite UNIQUE(kind, unique_key) 原子约束 */
+  uniqueKey?: (fields: Record<string, unknown>) => string | null | undefined;
+  /** 写入前校验与规范化：抛 Error/ArtifactError 即拦截；返回对象替换 fields */
+  beforeWrite?: (ctx: BeforeWriteContext) => Record<string, unknown> | void;
+  /** 提取列表标题、精简摘要与检索串 */
+  summarize?: (fields: Record<string, unknown>) => { title?: string; summary?: string; searchText?: string };
+  /** list 摘要投影中额外携带的 fields 键名 */
+  listFields?: string[];
 }
 
 // ---------------------------------------------------------------- 上下文
@@ -334,6 +428,7 @@ export type RunEvent =
   | { type: "task:retry"; taskId: string; pool: string; attempt: number; reason: string }
   | { type: "task:end"; taskId: string; pool: string; status: "done" | "failed" | "aborted"; attempts: number; ms: number; error?: string }
   | { type: "artifact:write"; id: string; kind: string; state: string; prev?: string; by: ArtifactSource["by"] }
+  | { type: "artifact:attach"; id: string; attachmentId: string; name: string; relPath: string; by: ArtifactSource["by"] }
   | { type: "artifact:rejected"; kind: string; path?: string; reason: string; by: ArtifactSource["by"]; taskId?: string }
   | { type: "summary"; session: string; tasks: string[]; mode: "digest" | "compress"; reused: boolean }
   | { type: "fork"; parent: string; child: string; inherit: string }
@@ -377,6 +472,19 @@ export class ArtifactError extends Error {
   constructor(msg: string) {
     super(msg);
     this.name = "ArtifactError";
+  }
+}
+
+export class ArtifactConflictError extends ArtifactError {
+  readonly existingId: string;
+  readonly existingState: string;
+  readonly uniqueKey?: string;
+  constructor(msg: string, info: { existingId: string; existingState: string; uniqueKey?: string }) {
+    super(msg);
+    this.name = "ArtifactConflictError";
+    this.existingId = info.existingId;
+    this.existingState = info.existingState;
+    this.uniqueKey = info.uniqueKey;
   }
 }
 

@@ -13,7 +13,8 @@ import type { Model } from "@earendil-works/pi-ai";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { AgentBook } from "./agents.ts";
-import { ArtifactStore, type CreateInput, type UpdateInput } from "./artifacts.ts";
+import { ArtifactStore, type AttachInput, type CreateInput, type UpdateInput } from "./artifacts.ts";
+import type { DatabaseSync } from "node:sqlite";
 import { acquireAll, Capacity, normalizeNeeds, PoolGate, type Permit } from "./sched.ts";
 import { DEFAULT_SUMMARY_PROMPT, type EntryLike } from "./serialize.ts";
 import { isValidSessionFile, Session, writeSessionFile, type SessionHost, type TrackFiles } from "./session.ts";
@@ -26,8 +27,14 @@ import {
   type AgentRole,
   type AgentSpec,
   type Artifact,
+  type ArtifactAttachment,
+  type ArtifactListOptions,
+  type ArtifactListResult,
+  type ArtifactMetricsProvider,
   type ArtifactSelector,
   type ArtifactSource,
+  type ArtifactStatsOptions,
+  type ArtifactStatsResult,
   type CapacityOptions,
   type GraphEdge,
   type KindSpec,
@@ -46,8 +53,10 @@ import {
 import { appendJSONL, atomicWriteJSON, ensureDir, newId, Notifier, readJSON, readJSONL } from "./util.ts";
 
 export interface RunOptions {
-  /** 运行目录：产物、会话、台账、state.json 都落这里。同一目录再启动 = 续跑 */
+  /** 运行目录：产物库 store.sqlite、会话、台账、state.json 都落这里。同一目录再启动 = 续跑 */
   workdir: string;
+  /** 附件归档根目录（attach 写入 <attachmentDir>/attachments/<artifactId>/<name>）；默认同 workdir */
+  attachmentDir?: string;
   /** agent 的工作目录（内置工具的根）。默认 process.cwd() */
   cwd?: string;
   /** pi 的模型运行时。默认 ModelRuntime.create()（读 ~/.pi/agent 下的凭证与 models.json） */
@@ -131,11 +140,21 @@ export class Run {
   readonly modelRuntime: ModelRuntime;
   /** 代码里读写产物（来源自动记为 code，在消费循环里还会带上池与条目） */
   readonly artifacts: {
+    readonly dbPath: string;
+    db(): DatabaseSync;
+    execExtensionSchema(sql: string): void;
     defineKind(kind: string, spec: KindSpec): void;
+    registerMetrics(name: string, provider: ArtifactMetricsProvider): void;
     create(kind: string, input?: CreateInput): Artifact;
-    update(id: string, input: UpdateInput, opts?: { expectState?: string | string[] }): Artifact;
+    update(id: string, input: UpdateInput, opts?: { expectState?: string | string[]; expectedVersion?: number }): Artifact;
     get(id: string): Artifact | undefined;
+    getMany(ids: readonly string[]): { items: Artifact[]; missingIds: string[] };
     query(sel: ArtifactSelector): Artifact[];
+    list(opts: ArtifactListOptions): ArtifactListResult;
+    listSince(sinceUpdatedAt: number, limit?: number): Artifact[];
+    stats(opts?: ArtifactStatsOptions): ArtifactStatsResult;
+    attach(artifactId: string, input: AttachInput): ArtifactAttachment;
+    listAttachments(artifactId: string): ArtifactAttachment[];
     counts(): Record<string, Record<string, number>>;
   };
 
@@ -191,14 +210,33 @@ export class Run {
     this.sessionMeta = readJSON<Record<string, SessionMeta>>(join(this.workdir, "sessions.json")) ?? {};
     appendJSONL(this.ledgerPath, { t: "run", runId: this.id, at: Date.now(), resumed: prevRuns > 0 });
 
-    this.store = new ArtifactStore(join(this.workdir, "artifacts"), (e) => this.emit(e), () => this.touch());
+    this.store = new ArtifactStore(
+      this.workdir,
+      (e) => this.emit(e),
+      () => this.touch(),
+      {
+        dbPath: join(this.workdir, "store.sqlite"),
+        legacyJsonDir: join(this.workdir, "artifacts"),
+        attachmentRoot: opts.attachmentDir ?? this.workdir,
+      },
+    );
     this.store.guard = (w) => this.guardWrite(w);
     this.artifacts = {
+      dbPath: this.store.dbPath,
+      db: () => this.store.db(),
+      execExtensionSchema: (sql) => this.store.execExtensionSchema(sql),
       defineKind: (kind, spec) => this.store.defineKind(kind, spec),
+      registerMetrics: (name, provider) => this.store.registerMetrics(name, provider),
       create: (kind, input = {}) => this.store.create(kind, input, this.codeSource()),
       update: (id, input, o) => this.store.update(id, input, this.codeSource(), o),
       get: (id) => this.store.get(id),
+      getMany: (ids) => this.store.getMany(ids),
       query: (sel) => this.store.query(sel),
+      list: (o) => this.store.list(o),
+      listSince: (since, limit) => this.store.listSince(since, limit),
+      stats: (o) => this.store.stats(o),
+      attach: (artifactId, input) => this.store.attach(artifactId, input, this.codeSource(), this.cwd),
+      listAttachments: (artifactId) => this.store.listAttachments(artifactId),
       counts: () => this.store.counts(),
     };
 
@@ -375,12 +413,13 @@ export class Run {
     return this.stopCtl.signal;
   }
 
-  /** 收尾：释放所有 pi 会话，写最终状态 */
+  /** 收尾：释放所有 pi 会话，写最终状态并安全关闭产物库 */
   async close(): Promise<void> {
     await Promise.all([...this.sessions.values()].map((s) => s.dispose()));
     this.status = "closed";
     if (this.stateTimer) clearTimeout(this.stateTimer);
     this.writeState();
+    this.store.close();
   }
 
   // ------------------------------------------------------------ 观测

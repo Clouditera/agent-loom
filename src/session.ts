@@ -32,8 +32,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { ArtifactStore } from "./artifacts.ts";
 import { CYCLE_TYPE, DIGEST_TYPE, cycleData, DEFAULT_SUMMARY_PROMPT, serializeSegment, type CycleData, type EntryLike } from "./serialize.ts";
-import type { AgentRole, ArtifactSource, AssetPath, ContextAsset, Digest, ForkOptions, InheritPlan, PiAgentOptions, PiResourceOptions, RunEvent, RunningTaskPolicy, SummarySpec, TakeMode, TaskView, ThinkingLevel } from "./types.ts";
-import { ArtifactError } from "./types.ts";
+import type { AgentRole, ArtifactSource, AssetPath, AttachmentKind, ContextAsset, Digest, DuplicatePolicy, ForkOptions, InheritPlan, PiAgentOptions, PiResourceOptions, RunEvent, RunningTaskPolicy, SummarySpec, TakeMode, TaskView, ThinkingLevel } from "./types.ts";
+import { ArtifactConflictError, ArtifactError } from "./types.ts";
 import { clip, hashText, Mutex, sha256 } from "./util.ts";
 
 export const DIGEST_KIND = "sdk:digest";
@@ -571,65 +571,178 @@ export class Session {
     }
   }
 
-  /** 产物工具：agent 通过它登记 / 推进 / 查询产物；来源自动带上当前任务 */
+  /** 统一 REST 风格产物工具：list / stats / get / create / patch / attach；来源自动带上当前任务 */
   private makeArtifactTool(): ToolDefinition<any, any, any> {
     const cfg = typeof this.role.artifactTool === "object" ? this.role.artifactTool : {};
-    const allowed = cfg.kinds ? new Set(cfg.kinds) : undefined;
+    const writeAllowed = cfg.kinds ? new Set(cfg.kinds) : undefined;
+    const readAllowed = cfg.readKinds ? new Set(cfg.readKinds) : writeAllowed;
     const store = this.host.artifacts;
-    const checkKind = (kind: string) => {
+    const checkWrite = (kind: string) => {
       if (kind.startsWith("sdk:")) throw new ArtifactError(`类型 ${kind} 是 SDK 保留类型，不能通过工具写`);
-      if (allowed && !allowed.has(kind)) throw new ArtifactError(`本角色只能操作这些类型：${[...allowed].join(", ")}`);
+      if (writeAllowed && !writeAllowed.has(kind)) throw new ArtifactError(`本角色只能写入这些类型：${[...writeAllowed].join(", ")}`);
     };
-    const brief = (a: { id: string; kind: string; state: string; fields: unknown; file?: unknown }) => ({ id: a.id, kind: a.kind, state: a.state, fields: a.fields, file: a.file });
-    const kindsHint = allowed ? `可用类型：${[...allowed].join(", ")}。` : "";
+    const checkRead = (kind: string) => {
+      if (kind.startsWith("sdk:")) throw new ArtifactError(`类型 ${kind} 是 SDK 保留类型，不可直接读取`);
+      if (readAllowed && !readAllowed.has(kind)) throw new ArtifactError(`本角色只能查询这些类型：${[...readAllowed].join(", ")}`);
+    };
+    const brief = (a: {
+      id: string; kind: string; state: string; uniqueKey?: string; version: number;
+      fields: unknown; file?: unknown; attachments?: unknown; createdAt: number; updatedAt: number;
+    }) => ({
+      id: a.id, kind: a.kind, state: a.state,
+      ...(a.uniqueKey ? { uniqueKey: a.uniqueKey } : {}),
+      version: a.version, fields: a.fields,
+      ...(a.file ? { file: a.file } : {}),
+      ...(a.attachments ? { attachments: a.attachments } : {}),
+      createdAt: a.createdAt, updatedAt: a.updatedAt,
+    });
+    const kindsHint = writeAllowed
+      ? (readAllowed && readAllowed !== writeAllowed
+          ? `可写：${[...writeAllowed].join(", ")}；可读：${[...readAllowed].join(", ")}。`
+          : `可用类型：${[...writeAllowed].join(", ")}。`)
+      : "";
     return defineTool({
       name: "artifact",
       label: "artifact",
       description:
-        `登记 / 推进 / 查询工作流产物。凡是要交给后续步骤处理的结果，都必须用它登记。${kindsHint}` +
-        "action=create 新建（kind, fields, 可选 state）；update 改状态或合并字段（id, state?, fields?）；get 读一条（id）；query 按类型与状态查（kind, state?）。",
+        `中央产物数据库工具（REST 风格单入口）。${kindsHint}` +
+        "op=list 分页查摘要（kind, state?, where?, q?, sort?, page?, pageSize?）；" +
+        "stats 看各类型/状态统计与指标（kind?, groupBy?）；" +
+        "get 按 id 或 ids[] 读完整详情与附件；" +
+        "create 新建（kind, fields, state?, id?, onDuplicate?）；" +
+        "patch 改状态或合并字段（id, state?, fields?, expectedVersion?）；" +
+        "attach 绑定文件附件（id, filePath, attachmentKind?, description?）。",
       parameters: Type.Object({
-        action: Type.Union([Type.Literal("create"), Type.Literal("update"), Type.Literal("get"), Type.Literal("query")]),
-        kind: Type.Optional(Type.String({ description: "产物类型" })),
-        id: Type.Optional(Type.String({ description: "产物编号（update/get）" })),
-        state: Type.Optional(Type.String({ description: "状态（create 可选，update 改状态，query 过滤）" })),
-        fields: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "字段（create 全量，update 浅合并，值为 null 删除）" })),
+        op: Type.Optional(Type.Union([
+          Type.Literal("list"),
+          Type.Literal("stats"),
+          Type.Literal("get"),
+          Type.Literal("create"),
+          Type.Literal("patch"),
+          Type.Literal("attach"),
+        ], { description: "操作类型：list | stats | get | create | patch | attach" })),
+        action: Type.Optional(Type.String({ description: "旧参数别名（兼容用，新调用请用 op）" })),
+        kind: Type.Optional(Type.String({ description: "产物类型（list/create 必填，stats 可选）" })),
+        id: Type.Optional(Type.String({ description: "产物编号（get/patch/attach 必填，create 可选自定义 id）" })),
+        ids: Type.Optional(Type.Array(Type.String(), { maxItems: 10, description: "批量读取编号（get 可选，最多 10 条）" })),
+        state: Type.Optional(Type.Union([Type.String(), Type.Array(Type.String())], { description: "状态（list 过滤可传数组；create/patch 传单值）" })),
+        where: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "list 按 fields 精确或集合匹配" })),
+        q: Type.Optional(Type.String({ description: "list 关键词搜索（命中标题/摘要/字段）" })),
+        groupBy: Type.Optional(Type.String({ description: "stats 按 fields.<groupBy> 二维分组" })),
+        sort: Type.Optional(Type.Union([Type.Literal("updated_desc"), Type.Literal("created_desc"), Type.Literal("created_asc")])),
+        page: Type.Optional(Type.Integer({ minimum: 1 })),
+        pageSize: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
+        fields: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "结构化字段（create 全量；patch 顶层合并，null 删除键）" })),
+        onDuplicate: Type.Optional(Type.Union([Type.Literal("reject"), Type.Literal("return_existing"), Type.Literal("upsert")])),
+        expectedVersion: Type.Optional(Type.Integer({ minimum: 1, description: "patch 乐观锁版本号" })),
+        filePath: Type.Optional(Type.String({ description: "attach 源文件路径（相对工作目录或绝对路径）" })),
+        attachmentKind: Type.Optional(Type.Union([
+          Type.Literal("poc"), Type.Literal("binary"), Type.Literal("screenshot"), Type.Literal("log"), Type.Literal("evidence"),
+        ])),
+        description: Type.Optional(Type.String({ description: "attach 附件简短说明" })),
       }),
       execute: async (_id, p) => {
         try {
+          const rawOp = p.op ?? normalizeLegacyAction(p.action);
+          if (!rawOp) throw new ArtifactError("必须提供 op（list | stats | get | create | patch | attach）");
           let out: unknown;
-          if (p.action === "create") {
+          if (rawOp === "create") {
             if (!p.kind) throw new ArtifactError("create 需要 kind");
-            checkKind(p.kind);
-            const a = store.create(p.kind, { fields: p.fields as Record<string, unknown> | undefined, state: p.state }, this.source("tool"));
+            if (Array.isArray(p.state)) throw new ArtifactError("create 的 state 必须是单个字符串");
+            checkWrite(p.kind);
+            const a = store.create(
+              p.kind,
+              {
+                id: p.id,
+                fields: p.fields as Record<string, unknown> | undefined,
+                state: p.state,
+                onDuplicate: p.onDuplicate as DuplicatePolicy | undefined,
+              },
+              this.source("tool"),
+            );
             this.current?.written.push(a.id);
             out = brief(a);
-          } else if (p.action === "update") {
-            if (!p.id) throw new ArtifactError("update 需要 id");
+          } else if (rawOp === "patch") {
+            if (!p.id) throw new ArtifactError("patch 需要 id");
+            if (Array.isArray(p.state)) throw new ArtifactError("patch 的 state 必须是单个字符串");
             const cur = store.get(p.id);
-            if (!cur) throw new ArtifactError(`找不到产物 ${p.id}；可先 query`);
-            checkKind(cur.kind);
-            const a = store.update(p.id, { state: p.state, fields: p.fields as Record<string, unknown> | undefined }, this.source("tool"));
+            if (!cur) throw new ArtifactError(`找不到产物 ${p.id}；可先用 op="list" 查询`);
+            checkWrite(cur.kind);
+            const a = store.update(
+              p.id,
+              { state: p.state, fields: p.fields as Record<string, unknown> | undefined },
+              this.source("tool"),
+              { expectedVersion: p.expectedVersion },
+            );
             this.current?.written.push(a.id);
             out = brief(a);
-          } else if (p.action === "get") {
-            if (!p.id) throw new ArtifactError("get 需要 id");
-            const a = store.get(p.id);
-            if (!a) throw new ArtifactError(`找不到产物 ${p.id}`);
-            out = brief(a);
+          } else if (rawOp === "get") {
+            if (p.ids && p.ids.length > 0) {
+              const res = store.getMany(p.ids.slice(0, 10));
+              for (const item of res.items) checkRead(item.kind);
+              out = { items: res.items.map(brief), ...(res.missingIds.length ? { missingIds: res.missingIds } : {}) };
+            } else {
+              if (!p.id) throw new ArtifactError("get 需要 id 或 ids");
+              const a = store.get(p.id);
+              if (!a) throw new ArtifactError(`找不到产物 ${p.id}`);
+              checkRead(a.kind);
+              out = brief(a);
+            }
+          } else if (rawOp === "list") {
+            if (!p.kind) throw new ArtifactError("list 需要 kind");
+            checkRead(p.kind);
+            out = store.list({
+              kind: p.kind,
+              state: p.state,
+              where: p.where as Record<string, unknown> | undefined,
+              q: p.q,
+              sort: p.sort,
+              page: p.page,
+              pageSize: p.pageSize,
+            });
+          } else if (rawOp === "stats") {
+            if (p.kind) checkRead(p.kind);
+            out = store.stats({ kind: p.kind, groupBy: p.groupBy, allowedKinds: readAllowed });
+          } else if (rawOp === "attach") {
+            if (!p.id) throw new ArtifactError("attach 需要目标产物 id");
+            if (!p.filePath) throw new ArtifactError("attach 需要 filePath");
+            const cur = store.get(p.id);
+            if (!cur) throw new ArtifactError(`找不到产物 ${p.id}，无法绑定附件`);
+            checkWrite(cur.kind);
+            out = store.attach(
+              p.id,
+              { filePath: p.filePath, kind: p.attachmentKind as AttachmentKind | undefined, description: p.description },
+              this.source("tool"),
+              this.host.cwd,
+            );
           } else {
-            if (!p.kind) throw new ArtifactError("query 需要 kind");
-            if (allowed && !allowed.has(p.kind)) throw new ArtifactError(`本角色只能查询这些类型：${[...allowed].join(", ")}`);
-            const list = store.query({ kind: p.kind, state: p.state });
-            out = { total: list.length, items: list.slice(0, 50).map(brief) };
+            throw new ArtifactError(`不支持的操作 op=${String(rawOp)}`);
           }
           return { content: [{ type: "text" as const, text: JSON.stringify(out, null, 2) }], details: {} };
         } catch (e) {
+          if (e instanceof ArtifactConflictError) {
+            return {
+              content: [{
+                type: "text" as const,
+                text: JSON.stringify({ error: "conflict", existingId: e.existingId, existingState: e.existingState, message: e.message }, null, 2),
+              }],
+              details: {},
+              isError: true,
+            };
+          }
           return { content: [{ type: "text" as const, text: `错误：${e instanceof Error ? e.message : String(e)}` }], details: {}, isError: true };
         }
       },
     });
   }
+}
+
+function normalizeLegacyAction(action: string | undefined): "list" | "stats" | "get" | "create" | "patch" | "attach" | undefined {
+  if (!action) return undefined;
+  if (action === "query") return "list";
+  if (action === "update") return "patch";
+  if (action === "list" || action === "stats" || action === "get" || action === "create" || action === "patch" || action === "attach") return action;
+  return undefined;
 }
 
 // ---------------------------------------------------------------- 辅助
