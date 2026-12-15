@@ -531,8 +531,8 @@ export class Run {
     if (!capName) throw new Error("没有可用于摘要的模型容量：请先 run.capacity(name, { model, concurrency })");
     const cap = this.capacityOf(capName);
     if (!cap.model) throw new Error(`容量 ${capName} 没有绑定模型，不能做摘要`);
-    const model = cap.model;
-    const permit = await cap.acquire(`summary:${newId("s")}`, 20, this.abortSignal);
+    const model = withPriorityHeader(cap.model, SUMMARY_PRIORITY);
+    const permit = await cap.acquire(`summary:${newId("s")}`, SUMMARY_PRIORITY, this.abortSignal);
     this.inflight++;
     try {
       const maxTokens = spec.maxTokens ?? (model.maxTokens > 0 ? Math.min(model.maxTokens, 32_000) : 16_000);
@@ -556,7 +556,8 @@ export class Run {
 
   private async completeWithRetry(model: Model<any>, system: string, user: string, maxTokens: number, reasoning?: ThinkingLevel): Promise<string> {
     let last = "";
-    for (let attempt = 1; attempt <= 3; attempt++) {
+    const maxAttempts = SUMMARY_RETRY_BASE_MS.length + 1;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       const msg = await this.modelRuntime.completeSimple(
         model,
         { systemPrompt: system, messages: [{ role: "user", content: user, timestamp: Date.now() }] },
@@ -567,6 +568,11 @@ export class Run {
       }
       if (msg.stopReason === "aborted") throw new Error("摘要被中止");
       last = msg.errorMessage ?? "模型错误";
+      if (attempt < maxAttempts) {
+        const base = parseRetryAfterMs(last) ?? SUMMARY_RETRY_BASE_MS[attempt - 1] ?? 12_000;
+        const waitMs = isTransientSummaryError(last) ? Math.round(base * (0.85 + Math.random() * 0.3)) : 1_000;
+        await sleepAbortable(waitMs, this.abortSignal);
+      }
     }
     throw new Error(`摘要模型调用失败：${last}`);
   }
@@ -757,7 +763,7 @@ export class Pool {
       admitted = true;
       permits = await acquireAll(caps, tag, priority, signal);
       // 思考强度：容量上的（外部配置落到那里）优先，角色的只作缺省，否则任务类型写在代码里的档位会盖掉用户配置
-      await session.ensureAgent(modelCap.model, modelCap.thinking ?? session.role.thinking ?? "medium");
+      await session.ensureAgent(withPriorityHeader(modelCap.model, priority), modelCap.thinking ?? session.role.thinking ?? "medium");
       session.current = { taskId, attempt: 0, pool: this.name, item: lane?.item, written: [] };
 
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -938,4 +944,40 @@ function anySignal(signals: Array<AbortSignal | undefined>): AbortSignal {
   const list = signals.filter((s): s is AbortSignal => !!s);
   if (list.length === 1) return list[0]!;
   return AbortSignal.any(list);
+}
+
+const SUMMARY_PRIORITY = 20;
+const SUMMARY_RETRY_BASE_MS = [2_000, 5_000, 12_000] as const;
+
+function withPriorityHeader(model: Model<any>, priority: Priority): Model<any> {
+  if (model.api !== "pi-messages") return model;
+  const tier = priority <= 25 ? "p1" : "p2";
+  return { ...model, headers: { ...(model.headers ?? {}), "x-loom-priority": tier } };
+}
+
+function isTransientSummaryError(message: string): boolean {
+  return /\b(429|50[0234])\b|rate.?limit|too many requests|overloaded|timed?\s*out|ECONNRESET|ETIMEDOUT|fetch failed|1302/i.test(message);
+}
+
+function parseRetryAfterMs(message: string): number | undefined {
+  const match = message.match(/retry[- ]after[:\s=]+(\d+)/i);
+  if (!match) return undefined;
+  const seconds = Number(match[1]);
+  return Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds * 1000, 60_000) : undefined;
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) return Promise.reject(new Error("等待重试被中止"));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error("等待重试被中止"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }

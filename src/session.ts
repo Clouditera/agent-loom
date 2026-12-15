@@ -284,7 +284,9 @@ export class Session {
 
   /** @internal */
   async ensureAgent(model: Model<any>, thinking: ThinkingLevel): Promise<AgentSession> {
-    const key = `${model.provider}/${model.id}`;
+    const baseKey = `${model.provider}/${model.id}`;
+    const priorityHeader = model.headers?.["x-loom-priority"] ?? "";
+    const key = priorityHeader ? `${baseKey}#${priorityHeader}` : baseKey;
     if (!this.agent) {
       const pi = await this.piOptions(model);
       const cwd = pi.cwd ?? this.host.cwd;
@@ -310,9 +312,9 @@ export class Session {
       });
       // 模型回退守卫：pi 在凭证缺失时可能静默换成别的模型，这里硬失败
       const got = session.model ? `${session.model.provider}/${session.model.id}` : "（无）";
-      if (got !== key) {
+      if (got !== baseKey) {
         session.dispose();
-        throw new Error(`模型回退：要求 ${key}，实际生效 ${got}。请检查该 provider 的凭证。`);
+        throw new Error(`模型回退：要求 ${baseKey}，实际生效 ${got}。请检查该 provider 的凭证。`);
       }
       this.agent = session;
       this.agentModelKey = key;
