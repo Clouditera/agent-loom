@@ -610,7 +610,7 @@ export class Session {
         "stats 看各类型/状态统计与指标（kind?, groupBy?）；" +
         "get 按 id 或 ids[] 读完整详情与附件；" +
         "create 新建（kind, fields, state?, id?, onDuplicate?）；" +
-        "patch 改状态或合并字段（id, state?, fields?, expectedVersion?）；" +
+        "patch 改状态、合并顶层 fields 或用 ops[] 做嵌套/数组局部更新（id, state?, fields?, ops?, expectedVersion?）；" +
         "attach 绑定文件附件（id, filePath, attachmentKind?, description?）。",
       parameters: Type.Object({
         op: Type.Optional(Type.Union([
@@ -633,6 +633,12 @@ export class Session {
         page: Type.Optional(Type.Integer({ minimum: 1 })),
         pageSize: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
         fields: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "结构化字段（create 全量；patch 顶层合并，null 删除键）" })),
+        ops: Type.Optional(Type.Array(Type.Object({
+          op: Type.Union([Type.Literal("set"), Type.Literal("append"), Type.Literal("upsert"), Type.Literal("remove")]),
+          path: Type.String({ description: "点分字段路径，例如 checks 或 architecture.storage" }),
+          value: Type.Optional(Type.Unknown({ description: "set / append / upsert 的值" })),
+          match: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "upsert / remove 匹配数组元素的键值条件，例如 { id: 'c1' }" })),
+        }), { maxItems: 50, description: "patch 结构化局部操作（避免覆盖整个数组或嵌套对象）" })),
         onDuplicate: Type.Optional(Type.Union([Type.Literal("reject"), Type.Literal("return_existing"), Type.Literal("upsert")])),
         expectedVersion: Type.Optional(Type.Integer({ minimum: 1, description: "patch 乐观锁版本号" })),
         filePath: Type.Optional(Type.String({ description: "attach 源文件路径（相对工作目录或绝对路径）" })),
@@ -670,7 +676,11 @@ export class Session {
             checkWrite(cur.kind);
             const a = store.update(
               p.id,
-              { state: p.state, fields: p.fields as Record<string, unknown> | undefined },
+              {
+                state: p.state,
+                fields: p.fields as Record<string, unknown> | undefined,
+                ops: p.ops as import("./artifacts.ts").FieldPatchOp[] | undefined,
+              },
               this.source("tool"),
               { expectedVersion: p.expectedVersion },
             );
@@ -709,9 +719,20 @@ export class Session {
             const cur = store.get(p.id);
             if (!cur) throw new ArtifactError(`找不到产物 ${p.id}，无法绑定附件`);
             checkWrite(cur.kind);
+            let content: Buffer | Uint8Array | undefined;
+            if (cfg.readAttachment) {
+              const rawPath = p.filePath.trim();
+              if (!rawPath) throw new ArtifactError("attach 需要提供 filePath");
+              const resolved = resolve(this.host.cwd, rawPath);
+              try {
+                content = await cfg.readAttachment(resolved);
+              } catch (err) {
+                throw new ArtifactError(`读取附件源文件失败（${rawPath}）：${err instanceof Error ? err.message : String(err)}`);
+              }
+            }
             out = store.attach(
               p.id,
-              { filePath: p.filePath, kind: p.attachmentKind as AttachmentKind | undefined, description: p.description },
+              { filePath: p.filePath, content, kind: p.attachmentKind as AttachmentKind | undefined, description: p.description },
               this.source("tool"),
               this.host.cwd,
             );

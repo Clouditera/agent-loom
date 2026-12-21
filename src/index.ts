@@ -15,5 +15,5 @@ export { Capacity } from "./sched.ts";
 export type { Permit } from "./sched.ts";
 export { DEFAULT_SUMMARY_PROMPT, serializeSegment } from "./serialize.ts";
 export { ArtifactStore } from "./artifacts.ts";
-export type { ArtifactStoreOptions, AttachInput, CreateInput, UpdateInput } from "./artifacts.ts";
+export type { ArtifactStoreOptions, AttachInput, CreateInput, FieldPatchOp, UpdateInput } from "./artifacts.ts";
 export * from "./types.ts";

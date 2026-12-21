@@ -125,8 +125,12 @@ export interface AgentRole {
   tools?: string[];
   /** 额外自定义工具；和 pi.customTools 合并 */
   customTools?: ToolDefinition<any, any, any>[];
-  /** 注入 SDK 的产物工具（默认开）；可限定允许写的类型与可读类型 */
-  artifactTool?: boolean | { kinds?: string[]; readKinds?: string[] };
+  /** 注入 SDK 的产物工具（默认开）；可限定允许写的类型、可读类型与跨沙箱读取附件源文件回调 */
+  artifactTool?: boolean | {
+    kinds?: string[];
+    readKinds?: string[];
+    readAttachment?: (filePath: string) => Promise<Buffer | Uint8Array>;
+  };
   /** 思考强度；不填用容量上模型串里的，再不填 "medium" */
   thinking?: ThinkingLevel;
 
