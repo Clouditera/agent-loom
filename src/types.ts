@@ -431,8 +431,8 @@ export type RunEvent =
   | { type: "task:start"; taskId: string; pool: string; session: string; attempt: number; label?: string }
   | { type: "task:retry"; taskId: string; pool: string; attempt: number; reason: string }
   | { type: "task:end"; taskId: string; pool: string; status: "done" | "failed" | "aborted"; attempts: number; ms: number; error?: string }
-  | { type: "artifact:write"; id: string; kind: string; state: string; prev?: string; by: ArtifactSource["by"] }
-  | { type: "artifact:attach"; id: string; attachmentId: string; name: string; relPath: string; by: ArtifactSource["by"] }
+  | { type: "artifact:write"; id: string; kind: string; state: string; prev?: string; by: ArtifactSource["by"]; pool?: string; version: number; changedFields?: string[] }
+  | { type: "artifact:attach"; id: string; attachmentId: string; name: string; relPath: string; kind: AttachmentKind; sizeBytes: number; by: ArtifactSource["by"]; pool?: string }
   | { type: "artifact:rejected"; kind: string; path?: string; reason: string; by: ArtifactSource["by"]; taskId?: string }
   | { type: "summary"; session: string; tasks: string[]; mode: "digest" | "compress"; reused: boolean }
   | { type: "fork"; parent: string; child: string; inherit: string }

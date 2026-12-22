@@ -594,7 +594,7 @@ export class ArtifactStore {
       this.recordEvent(id, kind, "create", null, state, source, now);
     });
 
-    this.emit({ type: "artifact:write", id, kind, state, by: source.by });
+    this.emit({ type: "artifact:write", id, kind, state, by: source.by, pool: source.pool, version: 1 });
     this.onWrite();
     return this.get(id)!;
   }
@@ -712,7 +712,19 @@ export class ArtifactStore {
       this.recordEvent(id, cur.kind, "patch", prev, nextState, source, now);
     });
 
-    this.emit({ type: "artifact:write", id, kind: cur.kind, state: nextState, prev, by: source.by });
+    const changedFields = [...new Set([...Object.keys(prevFields), ...Object.keys(nextFields)])]
+      .filter((key) => JSON.stringify(prevFields[key]) !== JSON.stringify(nextFields[key]));
+    this.emit({
+      type: "artifact:write",
+      id,
+      kind: cur.kind,
+      state: nextState,
+      prev,
+      by: source.by,
+      pool: source.pool,
+      version: nextVersion,
+      ...(changedFields.length > 0 ? { changedFields } : {}),
+    });
     this.onWrite();
     return this.get(id)!;
   }
@@ -781,7 +793,17 @@ export class ArtifactStore {
       this.recordEvent(artifactId, row.kind, "attach", row.state, row.state, source, now);
     });
 
-    this.emit({ type: "artifact:attach", id: artifactId, attachmentId: id, name: displayName, relPath, by: source.by });
+    this.emit({
+      type: "artifact:attach",
+      id: artifactId,
+      attachmentId: id,
+      name: displayName,
+      relPath,
+      kind: attKind,
+      sizeBytes: buf.length,
+      by: source.by,
+      pool: source.pool,
+    });
     this.onWrite();
     return { id, artifactId, name: displayName, relPath, mimeType, sizeBytes: buf.length, sha256: digest, kind: attKind, description, createdAt: now };
   }
