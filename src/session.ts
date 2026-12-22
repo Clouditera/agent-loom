@@ -72,7 +72,7 @@ export interface PromptOutcome {
 export class Session {
   readonly name: string;
   readonly file: string;
-  readonly role: AgentRole;
+  role: AgentRole;
   readonly parent?: string;
   /** 同一会话同一时刻只允许一个 Task */
   readonly lock = new Mutex();
@@ -463,6 +463,14 @@ export class Session {
     return { ok: true, output: agent.getLastAssistantText() ?? "" };
   }
 
+  /** 切换会话当前挂载的角色配置（若角色变更且空闲，先释放旧 pi 实例以便下次按新工具集重建） */
+  async useRole(role: AgentRole): Promise<void> {
+    if (this.role === role) return;
+    if (role.pi && typeof role.pi !== "function") assertNoManaged(role, role.pi);
+    if (!this.current) await this.dispose();
+    this.role = role;
+  }
+
   /**
    * 释放 pi 会话资源（会话文件保留，可再次打开）。
    * 先发 session_shutdown 让扩展收尾（如 MCP 断开连接），再释放。
@@ -635,7 +643,7 @@ export class Session {
         fields: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "结构化字段（create 全量；patch 顶层合并，null 删除键）" })),
         ops: Type.Optional(Type.Array(Type.Object({
           op: Type.Union([Type.Literal("set"), Type.Literal("append"), Type.Literal("upsert"), Type.Literal("remove")]),
-          path: Type.String({ description: "点分字段路径，例如 checks 或 architecture.storage" }),
+          path: Type.String({ description: "点分字段路径，例如 checked 或 architecture.storage" }),
           value: Type.Optional(Type.Unknown({ description: "set / append / upsert 的值" })),
           match: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "upsert / remove 匹配数组元素的键值条件，例如 { id: 'c1' }" })),
         }), { maxItems: 50, description: "patch 结构化局部操作（避免覆盖整个数组或嵌套对象）" })),

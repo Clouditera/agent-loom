@@ -304,7 +304,10 @@ export class Run {
   /** 开或复活一个会话（按名字）。同一 workdir 再启动时自动接上原会话文件（含崩溃遗留的未登记会话文件） */
   async session(name: string, role: AgentRole): Promise<Session> {
     const existing = this.reopenSession(name, role);
-    if (existing) return existing;
+    if (existing) {
+      await existing.useRole(role);
+      return existing;
+    }
     const file = this.createSessionFile(name, [], undefined, true);
     const s = Session.open(this.host, name, role, file, this.sessionMeta[name]?.parent);
     this.registerSession(s);
