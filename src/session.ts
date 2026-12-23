@@ -285,8 +285,8 @@ export class Session {
   /** @internal */
   async ensureAgent(model: Model<any>, thinking: ThinkingLevel): Promise<AgentSession> {
     const baseKey = `${model.provider}/${model.id}`;
-    const priorityHeader = model.headers?.["x-loom-priority"] ?? "";
-    const key = priorityHeader ? `${baseKey}#${priorityHeader}` : baseKey;
+    const loomHeaderSig = [model.headers?.["x-loom-priority"], model.headers?.["x-loom-stage"], model.headers?.["x-loom-node"]].filter(Boolean).join("|");
+    const key = loomHeaderSig ? `${baseKey}#${loomHeaderSig}` : baseKey;
     if (!this.agent) {
       const pi = await this.piOptions(model);
       const cwd = pi.cwd ?? this.host.cwd;

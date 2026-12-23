@@ -573,7 +573,7 @@ export class Run {
     if (!capName) throw new Error("没有可用于摘要的模型容量：请先 run.capacity(name, { model, concurrency })");
     const cap = this.capacityOf(capName);
     if (!cap.model) throw new Error(`容量 ${capName} 没有绑定模型，不能做摘要`);
-    const model = withPriorityHeader(cap.model, SUMMARY_PRIORITY);
+    const model = withPriorityHeader(cap.model, SUMMARY_PRIORITY, { stage: "summary" });
     const permit = await cap.acquire(`summary:${newId("s")}`, SUMMARY_PRIORITY, this.abortSignal);
     this.inflight++;
     try {
@@ -805,7 +805,10 @@ export class Pool {
       admitted = true;
       permits = await acquireAll(caps, tag, priority, signal);
       // 思考强度：容量上的（外部配置落到那里）优先，角色的只作缺省，否则任务类型写在代码里的档位会盖掉用户配置
-      await session.ensureAgent(withPriorityHeader(modelCap.model, priority), modelCap.thinking ?? session.role.thinking ?? "medium");
+      await session.ensureAgent(
+        withPriorityHeader(modelCap.model, priority, { stage: this.name, node: taskId }),
+        modelCap.thinking ?? session.role.thinking ?? "medium",
+      );
       session.current = { taskId, attempt: 0, pool: this.name, item: lane?.item, written: [] };
 
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -991,10 +994,22 @@ function anySignal(signals: Array<AbortSignal | undefined>): AbortSignal {
 const SUMMARY_PRIORITY = 20;
 const SUMMARY_RETRY_BASE_MS = [2_000, 5_000, 12_000] as const;
 
-function withPriorityHeader(model: Model<any>, priority: Priority): Model<any> {
+function asciiHeaderValue(value: string): string {
+  return /^[\x20-\x7e]+$/.test(value) ? value : encodeURIComponent(value);
+}
+
+function withPriorityHeader(model: Model<any>, priority: Priority, meta?: { stage?: string; node?: string }): Model<any> {
   if (model.api !== "pi-messages") return model;
   const tier = priority <= 25 ? "p1" : "p2";
-  return { ...model, headers: { ...(model.headers ?? {}), "x-loom-priority": tier } };
+  return {
+    ...model,
+    headers: {
+      ...(model.headers ?? {}),
+      "x-loom-priority": tier,
+      ...(meta?.stage ? { "x-loom-stage": asciiHeaderValue(meta.stage) } : {}),
+      ...(meta?.node ? { "x-loom-node": asciiHeaderValue(meta.node) } : {}),
+    },
+  };
 }
 
 function isTransientSummaryError(message: string): boolean {
