@@ -794,16 +794,19 @@ export class Pool {
 
     let releaseSession: (() => void) | undefined;
     let admitted = false;
+    let started = false;
     let permits: Permit[] = [];
     let status: "done" | "failed" | "aborted" = "failed";
     let lastErr = "";
     run.inflight++;
-    run.taskStarted(rec);
     try {
       releaseSession = await session.lock.lock(signal);
       await this.gate.admit(tag, signal);
       admitted = true;
       permits = await acquireAll(caps, tag, priority, signal);
+      rec.startedAt = Date.now();
+      started = true;
+      run.taskStarted(rec);
       // 思考强度：容量上的（外部配置落到那里）优先，角色的只作缺省，否则任务类型写在代码里的档位会盖掉用户配置
       await session.ensureAgent(
         withPriorityHeader(modelCap.model, priority, { stage: this.name, node: taskId }),
@@ -854,11 +857,15 @@ export class Pool {
       if (admitted) this.gate.release(tag, status === "done");
       releaseSession?.();
       run.inflight--;
-      rec.status = status;
-      rec.endedAt = Date.now();
-      if (status !== "done") rec.error = lastErr;
-      run.emit({ type: "task:end", taskId, pool: this.name, status, attempts: rec.attempt, ms: rec.endedAt - rec.startedAt, error: rec.error });
-      run.taskEnded(rec);
+      if (started) {
+        rec.status = status;
+        rec.endedAt = Date.now();
+        if (status !== "done") rec.error = lastErr;
+        run.emit({ type: "task:end", taskId, pool: this.name, status, attempts: rec.attempt, ms: rec.endedAt - rec.startedAt, error: rec.error });
+        run.taskEnded(rec);
+      } else {
+        run.touch();
+      }
     }
   }
 
