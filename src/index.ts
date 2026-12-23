@@ -14,6 +14,7 @@ export type { TrackFiles } from "./session.ts";
 export { Capacity } from "./sched.ts";
 export type { Permit } from "./sched.ts";
 export { DEFAULT_SUMMARY_PROMPT, serializeSegment } from "./serialize.ts";
+export { DEFAULT_RECOVERY_POLICY, isDeterministicModelError, type RecoveryPolicy } from "./recovery.ts";
 export { ArtifactStore } from "./artifacts.ts";
 export type { ArtifactStoreOptions, AttachInput, CreateInput, UpdateInput } from "./artifacts.ts";
 export * from "./types.ts";

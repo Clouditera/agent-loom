@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { createExtensionRuntime, SettingsManager, type ExtensionAPI, type ResourceLoader } from "@earendil-works/pi-coding-agent";
 import type { AgentRole } from "../src/index.ts";
 import { fauxAssistantMessage, fauxToolCall } from "../src/testing.ts";

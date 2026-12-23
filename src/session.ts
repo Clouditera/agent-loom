@@ -31,6 +31,14 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { ArtifactStore } from "./artifacts.ts";
+import {
+  EMPTY_TURN_NUDGE_PROMPT,
+  inspectTurnMessages,
+  isDeterministicModelError,
+  LENGTH_CONTINUATION_PROMPT,
+  type RecoveryPolicy,
+  type TurnMessageLike,
+} from "./recovery.ts";
 import { CYCLE_TYPE, DIGEST_TYPE, cycleData, DEFAULT_SUMMARY_PROMPT, serializeSegment, type CycleData, type EntryLike } from "./serialize.ts";
 import type { AgentRole, ArtifactSource, AssetPath, AttachmentKind, ContextAsset, Digest, DuplicatePolicy, ForkOptions, InheritPlan, PiAgentOptions, PiResourceOptions, RunEvent, RunningTaskPolicy, SummarySpec, TakeMode, TaskView, ThinkingLevel } from "./types.ts";
 import { ArtifactConflictError, ArtifactError } from "./types.ts";
@@ -53,6 +61,7 @@ export interface SessionHost {
   modelRuntime: import("@earendil-works/pi-coding-agent").ModelRuntime;
   artifacts: ArtifactStore;
   piSettings: Record<string, unknown>;
+  recovery: RecoveryPolicy;
   trackFiles: TrackFiles[];
   emit(e: RunEvent): void;
   summarize(text: string, spec: SummarySpec): Promise<string>;
@@ -67,6 +76,8 @@ export interface PromptOutcome {
   output: string;
   error?: string;
   aborted?: boolean;
+  /** false = 确定性失败或语义恢复已耗尽，外层 Pool 不应盲目重跑 */
+  retryable?: boolean;
 }
 
 export class Session {
@@ -85,6 +96,7 @@ export class Session {
   private agentModelKey?: string;
   private unsubscribe?: () => void;
   private pendingArgs = new Map<string, Record<string, unknown>>();
+  private recoveryCount = 0;
 
   private constructor(host: SessionHost, name: string, role: AgentRole, file: string, parent?: string) {
     this.host = host;
@@ -428,39 +440,100 @@ export class Session {
     return this.sm.appendCustomEntry(CYCLE_TYPE, data);
   }
 
-  /** @internal 发一次提示词，等这一轮彻底结束；模型错误不抛，返回失败原因 */
+  /** @internal 发一次提示词，等这一轮彻底结束；内置 L3 截断/仅思考空转续推，模型错误不抛 */
   async promptOnce(text: string, opts: { signal?: AbortSignal; timeoutMs?: number }): Promise<PromptOutcome> {
     const agent = this.agent;
     if (!agent) throw new Error("内部错误：会话还没有绑定模型");
-    const before = agent.messages.length;
-    let timedOut = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const onAbort = () => void agent.abort();
-    opts.signal?.addEventListener("abort", onAbort, { once: true });
-    if (opts.timeoutMs && opts.timeoutMs > 0) {
-      timer = setTimeout(() => {
-        timedOut = true;
-        void agent.abort();
-      }, opts.timeoutMs);
+    const policy = this.host.recovery;
+    let currentPrompt = text;
+    let lengthAttempts = 0;
+    let emptyAttempts = 0;
+    let anyToolActivity = false;
+    const deadline = opts.timeoutMs && opts.timeoutMs > 0 ? Date.now() + opts.timeoutMs : undefined;
+
+    for (;;) {
+      const before = agent.messages.length;
+      let timedOut = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let observedAssistant: TurnMessageLike | undefined;
+      const unsubTurn = agent.subscribe((ev) => {
+        if (ev.type === "message_end" && (ev.message as TurnMessageLike | undefined)?.role === "assistant") {
+          observedAssistant = ev.message as TurnMessageLike;
+        }
+      });
+      const onAbort = () => void agent.abort();
+      opts.signal?.addEventListener("abort", onAbort, { once: true });
+      const remainingMs = deadline !== undefined ? deadline - Date.now() : undefined;
+      if (remainingMs !== undefined) {
+        if (remainingMs <= 0) {
+          unsubTurn();
+          opts.signal?.removeEventListener("abort", onAbort);
+          return { ok: false, output: "", error: `单次尝试超时（${opts.timeoutMs}ms）`, retryable: true };
+        }
+        timer = setTimeout(() => {
+          timedOut = true;
+          void agent.abort();
+        }, remainingMs);
+      }
+      try {
+        await agent.prompt(currentPrompt);
+        await agent.waitForIdle();
+      } catch (e) {
+        if (opts.signal?.aborted) return { ok: false, output: "", aborted: true, error: "已中止", retryable: false };
+        const msg = e instanceof Error ? e.message : String(e);
+        return { ok: false, output: "", error: msg, retryable: !isDeterministicModelError(msg) };
+      } finally {
+        unsubTurn();
+        if (timer) clearTimeout(timer);
+        opts.signal?.removeEventListener("abort", onAbort);
+      }
+      if (opts.signal?.aborted) return { ok: false, output: "", aborted: true, error: "已中止", retryable: false };
+      if (timedOut) return { ok: false, output: "", error: `单次尝试超时（${opts.timeoutMs}ms）`, retryable: true };
+
+      const fresh = agent.messages.slice(before) as TurnMessageLike[];
+      const turn = inspectTurnMessages(fresh.length > 0 || !observedAssistant ? fresh : [observedAssistant]);
+      if (turn.hadToolActivity) anyToolActivity = true;
+      const last = turn.last ?? observedAssistant;
+      if (!last) return { ok: false, output: "", error: "模型没有回复", retryable: true };
+      if (last.stopReason === "aborted") return { ok: false, output: "", aborted: true, error: "已中止", retryable: false };
+      if (last.stopReason === "error") {
+        const msg = last.errorMessage || "模型返回错误";
+        return { ok: false, output: "", error: msg, retryable: !isDeterministicModelError(msg) };
+      }
+      if (last.stopReason === "length") {
+        if (lengthAttempts < policy.maxLengthContinuations && this.recoveryCount < policy.maxPerSession) {
+          lengthAttempts++;
+          this.recoveryCount++;
+          this.host.emit({ type: "session:recovery", session: this.name, kind: "length", attempt: lengthAttempts, limit: policy.maxLengthContinuations });
+          currentPrompt = LENGTH_CONTINUATION_PROMPT;
+          continue;
+        }
+        return {
+          ok: false,
+          output: "",
+          error: "output_truncated: 模型多次达到单次输出上限（stopReason=length）未能完成输出，请检查模型最大输出 Token 配置",
+          retryable: false,
+        };
+      }
+      if (turn.hasThinking && !turn.hasVisibleText && !turn.hasToolCall) {
+        if (emptyAttempts < policy.maxEmptyTurnNudges && this.recoveryCount < policy.maxPerSession) {
+          emptyAttempts++;
+          this.recoveryCount++;
+          this.host.emit({ type: "session:recovery", session: this.name, kind: "empty_turn", attempt: emptyAttempts, limit: policy.maxEmptyTurnNudges });
+          currentPrompt = EMPTY_TURN_NUDGE_PROMPT;
+          continue;
+        }
+        if (!anyToolActivity) {
+          return {
+            ok: false,
+            output: "",
+            error: "empty_turn: 模型仅输出思考过程，未产出正文或工具调用",
+            retryable: false,
+          };
+        }
+      }
+      return { ok: true, output: agent.getLastAssistantText() ?? "" };
     }
-    try {
-      await agent.prompt(text);
-      await agent.waitForIdle();
-    } catch (e) {
-      if (opts.signal?.aborted) return { ok: false, output: "", aborted: true, error: "已中止" };
-      return { ok: false, output: "", error: e instanceof Error ? e.message : String(e) };
-    } finally {
-      if (timer) clearTimeout(timer);
-      opts.signal?.removeEventListener("abort", onAbort);
-    }
-    if (opts.signal?.aborted) return { ok: false, output: "", aborted: true, error: "已中止" };
-    if (timedOut) return { ok: false, output: "", error: `单次尝试超时（${opts.timeoutMs}ms）` };
-    const fresh = agent.messages.slice(before) as Array<{ role?: string; stopReason?: string; errorMessage?: string }>;
-    const last = [...fresh].reverse().find((m) => m.role === "assistant");
-    if (!last) return { ok: false, output: "", error: "模型没有回复" };
-    if (last.stopReason === "error") return { ok: false, output: "", error: last.errorMessage || "模型返回错误" };
-    if (last.stopReason === "aborted") return { ok: false, output: "", aborted: true, error: "已中止" };
-    return { ok: true, output: agent.getLastAssistantText() ?? "" };
   }
 
   /**
