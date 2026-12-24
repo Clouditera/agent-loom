@@ -30,6 +30,19 @@ export interface CapacityOptions {
   agingMs?: number;
 }
 
+export interface OutlierPolicy {
+  /** 启用离群截断前需积累的已完成同侪样本数，默认 5 */
+  minSamples?: number;
+  /** 中位数倍数下界（Budget >= medianMultiplier * Median），默认 4 */
+  medianMultiplier?: number;
+  /** 鲁棒离散度倍数（Budget >= Median + madSigmaMultiplier * 1.4826 * MAD），默认 5 */
+  madSigmaMultiplier?: number;
+  /** 最近 2 轮内有实质产物写入时的单次收尾宽限比例，默认 0.25（+25%） */
+  recentWriteGrace?: number;
+  /** 单任务最多触发几次离群干净重置，默认 1（重置后仍超预算则放行跑完） */
+  maxResets?: number;
+}
+
 export interface PoolOptions {
   /** 需要哪些容量：名字、名字列表、或 {名字: 份数}。一个池最多需要一个模型容量 */
   needs?: string | string[] | Record<string, number>;
@@ -41,6 +54,8 @@ export interface PoolOptions {
   reads?: ArtifactSelector;
   /** 输出：本池会写出哪些 类型(+状态)。声明了就校验：本池任务写出未声明的类型/状态会报错 */
   writes?: WriteSpec | WriteSpec[];
+  /** 同侪自适应消耗离群截断与干净重采样策略（设为 true 使用默认策略） */
+  outlier?: boolean | OutlierPolicy;
 }
 
 /** 输出声明：state 不填 = 该类型任意状态 */
@@ -430,6 +445,18 @@ export type RunEvent =
   | { type: "capacity:release"; capacity: string; tag: string; heldMs: number }
   | { type: "task:start"; taskId: string; pool: string; session: string; attempt: number; label?: string }
   | { type: "task:retry"; taskId: string; pool: string; attempt: number; reason: string }
+  | {
+      type: "task:outlier-reset";
+      taskId: string;
+      pool: string;
+      session: string;
+      resetCount: number;
+      outputTokens: number;
+      budgetTokens: number;
+      peerMedianTokens: number;
+      peerSamples: number;
+      archivedFile?: string;
+    }
   | { type: "task:end"; taskId: string; pool: string; status: "done" | "failed" | "aborted"; attempts: number; ms: number; error?: string }
   | { type: "artifact:write"; id: string; kind: string; state: string; prev?: string; by: ArtifactSource["by"]; pool?: string; version: number; changedFields?: string[] }
   | { type: "artifact:attach"; id: string; attachmentId: string; name: string; relPath: string; kind: AttachmentKind; sizeBytes: number; by: ArtifactSource["by"]; pool?: string }

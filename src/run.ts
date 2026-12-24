@@ -17,7 +17,7 @@ import { ArtifactStore, type AttachInput, type CreateInput, type UpdateInput } f
 import type { DatabaseSync } from "node:sqlite";
 import { acquireAll, Capacity, normalizeNeeds, PoolGate, type Permit } from "./sched.ts";
 import { DEFAULT_SUMMARY_PROMPT, type EntryLike } from "./serialize.ts";
-import { isValidSessionFile, Session, writeSessionFile, type SessionHost, type TrackFiles } from "./session.ts";
+import { isValidSessionFile, Session, writeSessionFile, type OutlierCheckState, type OutlierTrigger, type SessionHost, type TrackFiles } from "./session.ts";
 import {
   RunStopped,
   SummaryFailed,
@@ -38,6 +38,7 @@ import {
   type CapacityOptions,
   type GraphEdge,
   type KindSpec,
+  type OutlierPolicy,
   type PoolGraph,
   type ModelRef,
   type PoolOptions,
@@ -124,6 +125,8 @@ interface TaskRecord {
   startedAt: number;
   status?: "done" | "failed" | "aborted";
   endedAt?: number;
+  outputTokens?: number;
+  outlierResets?: number;
   error?: string;
 }
 
@@ -166,6 +169,7 @@ export class Run {
   private sessions = new Map<string, Session>();
   private sessionMeta: Record<string, SessionMeta>;
   private steps = new Map<string, { result: unknown; at: number }>();
+  private historicalPoolOutputs = new Map<string, number[]>();
   private listeners = new Set<(e: TimedEvent) => void>();
   private events: TimedEvent[] = [];
   private summaryCapacity?: string;
@@ -210,7 +214,14 @@ export class Run {
     const rows = readJSONL<LedgerRow>(this.ledgerPath);
     const prevRuns = rows.filter((r) => r.t === "run").length;
     this.id = `run-${prevRuns + 1}-${Date.now().toString(36)}`;
-    for (const r of rows) if (r.t === "step" && r.status === "done") this.steps.set(String(r.name), { result: r.result, at: Number(r.at) });
+    for (const r of rows) {
+      if (r.t === "step" && r.status === "done") this.steps.set(String(r.name), { result: r.result, at: Number(r.at) });
+      if (r.t === "task" && r.status === "done" && typeof r.pool === "string" && typeof r.outputTokens === "number" && r.outputTokens > 0) {
+        const list = this.historicalPoolOutputs.get(r.pool) ?? [];
+        list.push(r.outputTokens);
+        this.historicalPoolOutputs.set(r.pool, list);
+      }
+    }
     this.sessionMeta = readJSON<Record<string, SessionMeta>>(join(this.workdir, "sessions.json")) ?? {};
     appendJSONL(this.ledgerPath, { t: "run", runId: this.id, at: Date.now(), resumed: prevRuns > 0 });
 
@@ -299,7 +310,7 @@ export class Run {
     if (opts.reads && !opts.reads.kind) throw new Error(`池 ${name} 的 reads 需要 kind`);
     const writes = opts.writes === undefined ? undefined : [opts.writes].flat();
     for (const w of writes ?? []) if (!w.kind) throw new Error(`池 ${name} 的 writes 需要 kind`);
-    const p = new Pool(this, name, needs, opts.concurrency, opts.priority ?? 50, opts.reads, writes);
+    const p = new Pool(this, name, needs, opts.concurrency, opts.priority ?? 50, opts.reads, writes, opts.outlier, this.historicalPoolOutputs.get(name));
     this.pools.set(name, p);
     this.dirty();
     return p;
@@ -748,6 +759,32 @@ export class Run {
 
 // ================================================================ 池
 
+interface ResolvedOutlierPolicy {
+  minSamples: number;
+  medianMultiplier: number;
+  madSigmaMultiplier: number;
+  recentWriteGrace: number;
+  maxResets: number;
+}
+
+function resolveOutlierPolicy(spec?: boolean | OutlierPolicy): ResolvedOutlierPolicy | undefined {
+  if (!spec) return undefined;
+  const o = spec === true ? {} : spec;
+  return {
+    minSamples: Math.max(2, Math.floor(o.minSamples ?? 5)),
+    medianMultiplier: Math.max(1.5, o.medianMultiplier ?? 4),
+    madSigmaMultiplier: Math.max(1, o.madSigmaMultiplier ?? 5),
+    recentWriteGrace: Math.max(0, o.recentWriteGrace ?? 0.25),
+    maxResets: Math.max(1, Math.floor(o.maxResets ?? 1)),
+  };
+}
+
+function medianSorted(sorted: readonly number[]): number {
+  if (sorted.length === 0) return 0;
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
 export class Pool {
   readonly name: string;
   readonly priority: Priority;
@@ -758,6 +795,9 @@ export class Pool {
   private owner: Run;
   private needs: Array<{ capacity: string; count: number }>;
   private gate: PoolGate;
+  private outlier?: ResolvedOutlierPolicy;
+  private peerOutputs: number[] = [];
+  private outlierResetsTotal = 0;
   private consumers: Array<{ reads: ArtifactSelector; report: ConsumeReport; active: number }> = [];
 
   /** @internal 用 run.pool() */
@@ -769,6 +809,8 @@ export class Pool {
     priority: Priority,
     reads?: ArtifactSelector,
     writes?: WriteSpec[],
+    outlier?: boolean | OutlierPolicy,
+    initialPeerOutputs?: readonly number[],
   ) {
     this.owner = run;
     this.name = name;
@@ -777,6 +819,29 @@ export class Pool {
     this.needs = needs;
     this.gate = new PoolGate(name, concurrency);
     this.priority = priority;
+    this.outlier = resolveOutlierPolicy(outlier);
+    if (initialPeerOutputs?.length) {
+      this.peerOutputs.push(...initialPeerOutputs.slice(-500));
+    }
+  }
+
+  private computeOutlierBaseline(): { budget: number; median: number; samples: number } | undefined {
+    const cfg = this.outlier;
+    if (!cfg || this.peerOutputs.length < cfg.minSamples) return undefined;
+    const sorted = [...this.peerOutputs].sort((a, b) => a - b);
+    const med = medianSorted(sorted);
+    if (med <= 0) return undefined;
+    const absDev = sorted.map((x) => Math.abs(x - med)).sort((a, b) => a - b);
+    const mad = medianSorted(absDev);
+    const sigmaMad = 1.4826 * mad;
+    const budget = Math.ceil(Math.max(cfg.medianMultiplier * med, med + cfg.madSigmaMultiplier * sigmaMad));
+    return { budget, median: Math.round(med), samples: sorted.length };
+  }
+
+  private recordPeerOutput(tokens: number): void {
+    if (!Number.isFinite(tokens) || tokens <= 0) return;
+    this.peerOutputs.push(tokens);
+    if (this.peerOutputs.length > 500) this.peerOutputs.splice(0, this.peerOutputs.length - 500);
   }
 
   setConcurrency(n: number): void {
@@ -818,23 +883,51 @@ export class Pool {
       rec.startedAt = Date.now();
       started = true;
       run.taskStarted(rec);
+      const taskModel = withPriorityHeader(modelCap.model, priority, { stage: this.name, node: taskId });
+      const taskThinking = modelCap.thinking ?? session.role.thinking ?? "medium";
       // 思考强度：容量上的（外部配置落到那里）优先，角色的只作缺省，否则任务类型写在代码里的档位会盖掉用户配置
-      await session.ensureAgent(
-        withPriorityHeader(modelCap.model, priority, { stage: this.name, node: taskId }),
-        modelCap.thinking ?? session.role.thinking ?? "medium",
-      );
+      await session.ensureAgent(taskModel, taskThinking);
+      const priorEntries = this.outlier ? session.snapshotPreTaskEntries() : [];
       session.current = { taskId, attempt: 0, pool: this.name, item: lane?.item, written: [] };
 
-      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      let outlierResets = 0;
+      for (let attempt = 1; attempt <= maxAttempts; ) {
         rec.attempt = attempt;
         session.current.attempt = attempt;
+        let graceGranted = false;
+        const checkOutlier =
+          this.outlier && outlierResets < this.outlier.maxResets
+            ? (st: OutlierCheckState): OutlierTrigger | undefined => {
+                if (st.inToolExecution) return undefined;
+                const base = this.computeOutlierBaseline();
+                if (!base) return undefined;
+                let effectiveBudget = base.budget;
+                if (graceGranted) {
+                  effectiveBudget = Math.ceil(base.budget * (1 + this.outlier!.recentWriteGrace));
+                } else if (st.liveOutputTokens > base.budget && st.recentWrite && this.outlier!.recentWriteGrace > 0) {
+                  graceGranted = true;
+                  effectiveBudget = Math.ceil(base.budget * (1 + this.outlier!.recentWriteGrace));
+                }
+                if (st.liveOutputTokens <= effectiveBudget) return undefined;
+                return {
+                  liveOutputTokens: st.liveOutputTokens,
+                  budgetTokens: effectiveBudget,
+                  peerMedianTokens: base.median,
+                  peerSamples: base.samples,
+                };
+              }
+            : undefined;
+
         const text = attempt === 1 ? this.withHint(prompt, session, opts) : (opts.retry?.retryPrompt ?? defaultRetryPrompt)(lastErr, attempt, prompt);
         session.appendCycle({ phase: "start", taskId, attempt, session: session.name, label: opts.label, prompt: text.slice(0, 400) });
         run.emit({ type: "task:start", taskId, pool: this.name, session: session.name, attempt, label: opts.label });
-        const r = await session.promptOnce(text, { signal, timeoutMs: opts.timeoutMs });
+        const r = await session.promptOnce(text, { signal, timeoutMs: opts.timeoutMs, checkOutlier });
         if (r.ok) {
           session.appendCycle({ phase: "end", taskId, attempt, session: session.name, status: "done" });
           status = "done";
+          rec.outputTokens = r.outputTokens;
+          if (outlierResets > 0) rec.outlierResets = outlierResets;
+          this.recordPeerOutput(r.outputTokens);
           const written = [...new Set(session.current.written)];
           return {
             taskId,
@@ -850,9 +943,33 @@ export class Pool {
           status = "aborted";
           throw new TaskAborted(taskId);
         }
+        if (r.outlier && this.outlier && outlierResets < this.outlier.maxResets) {
+          const reason = `同侪消耗离群重置（输出 ${r.outlier.liveOutputTokens} > 预算 ${r.outlier.budgetTokens}，同侪中位数 ${r.outlier.peerMedianTokens}，样本 ${r.outlier.peerSamples}）`;
+          session.appendCycle({ phase: "end", taskId, attempt, session: session.name, status: "aborted", error: reason });
+          outlierResets++;
+          this.outlierResetsTotal++;
+          rec.outlierResets = outlierResets;
+          const archivedFile = await session.resetForOutlier(`${taskId}-outlier${outlierResets}`, priorEntries);
+          await session.ensureAgent(taskModel, taskThinking);
+          run.emit({
+            type: "task:outlier-reset",
+            taskId,
+            pool: this.name,
+            session: session.name,
+            resetCount: outlierResets,
+            outputTokens: r.outlier.liveOutputTokens,
+            budgetTokens: r.outlier.budgetTokens,
+            peerMedianTokens: r.outlier.peerMedianTokens,
+            peerSamples: r.outlier.peerSamples,
+            ...(archivedFile ? { archivedFile } : {}),
+          });
+          attempt = 1;
+          continue;
+        }
         session.appendCycle({ phase: "end", taskId, attempt, session: session.name, status: "failed", error: r.error });
         lastErr = r.error ?? "未知错误";
         if (attempt < maxAttempts) run.emit({ type: "task:retry", taskId, pool: this.name, attempt, reason: lastErr });
+        attempt++;
       }
       throw new TaskFailed(taskId, maxAttempts, lastErr);
     } catch (e) {
@@ -978,12 +1095,22 @@ export class Pool {
   }
 
   stats() {
+    const baseline = this.computeOutlierBaseline();
     return {
       ...this.gate.stats(),
       priority: this.priority,
       needs: this.needs,
       reads: this.reads ? { kind: this.reads.kind, state: this.reads.state } : undefined,
       writes: this.writes,
+      ...(this.outlier
+        ? {
+            outlier: {
+              samples: this.peerOutputs.length,
+              resets: this.outlierResetsTotal,
+              ...(baseline ? { medianTokens: baseline.median, budgetTokens: baseline.budget } : {}),
+            },
+          }
+        : {}),
       consumers: this.consumers.map((c) => ({ reads: { kind: c.reads.kind, state: c.reads.state }, active: c.active, ...c.report })),
     };
   }
