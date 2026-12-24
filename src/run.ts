@@ -73,6 +73,8 @@ export interface RunOptions {
   agents?: AgentConfigs;
   /** 消费循环没活时的轮询间隔（毫秒），默认 1000（有新产物写入会立刻唤醒） */
   pollMs?: number;
+  /** 会话有效上下文窗口上限（token）；若底层模型 contextWindow 更大则封顶在此值以提前触发自动压缩 */
+  maxContextTokens?: number;
 }
 
 export interface ConsumeOptions {
@@ -171,6 +173,7 @@ export class Run {
   private readonly agentConfigs: AgentConfigs;
   private piSettings: Record<string, unknown>;
   private quietMs: number;
+  private maxContextTokens?: number;
   /** @internal */ readonly pollMs: number;
   /** @internal */ readonly notifier = new Notifier();
   /** @internal */ readonly claims = new Set<string>();
@@ -200,6 +203,7 @@ export class Run {
     this.piSettings = opts.piSettings ?? { compaction: { enabled: true }, retry: { enabled: true, maxRetries: 2 } };
     this.quietMs = opts.quietMs ?? 1500;
     this.pollMs = opts.pollMs ?? 1000;
+    this.maxContextTokens = opts.maxContextTokens;
     ensureDir(join(this.workdir, "sessions"));
 
     // 续跑：读台账（已完成的串行步）与会话表
@@ -623,8 +627,15 @@ export class Run {
    * "provider/model[:thinking]" 拆成模型与档位。先拆出模型、拿到 pi 的模型对象，再看尾巴是不是它**自己**支持的档位：
    * 这样模型名里的冒号（`ollama/llama3:8b`）不会被误拆，新档位也不需要在这里添一份名单。
    */
+  private clampModel(model: Model<any>): Model<any> {
+    if (this.maxContextTokens && this.maxContextTokens > 0 && model.contextWindow > this.maxContextTokens) {
+      return { ...model, contextWindow: this.maxContextTokens };
+    }
+    return model;
+  }
+
   private resolveModel(ref: ModelRef): { model: Model<any>; thinking?: ThinkingLevel } {
-    if (typeof ref !== "string") return { model: ref };
+    if (typeof ref !== "string") return { model: this.clampModel(ref) };
     const slash = ref.indexOf("/");
     if (slash <= 0) throw new Error(`模型写法应为 "provider/model[:thinking]"，收到 ${ref}`);
     const provider = ref.slice(0, slash);
@@ -633,7 +644,7 @@ export class Run {
     const levels = colon > 0 ? this.thinkingLevelsOf(provider, rest.slice(0, colon)) : [];
     const tail = colon > 0 ? rest.slice(colon + 1) : "";
     const isLevel = colon > 0 && levels.includes(tail as ThinkingLevel);
-    const model = this.modelOf(provider, isLevel ? rest.slice(0, colon) : rest, ref);
+    const model = this.clampModel(this.modelOf(provider, isLevel ? rest.slice(0, colon) : rest, ref));
     return { model, thinking: isLevel ? (tail as ThinkingLevel) : undefined };
   }
 
