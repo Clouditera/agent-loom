@@ -31,7 +31,7 @@ export interface CapacityOptions {
 }
 
 export interface OutlierPolicy {
-  /** 启用离群截断前需积累的已完成同侪样本数，默认 5 */
+  /** 启用离群截断前需积累的已完成同侪样本数，默认 4 */
   minSamples?: number;
   /** 中位数倍数下界（Budget >= medianMultiplier * Median），默认 4 */
   medianMultiplier?: number;
@@ -39,8 +39,34 @@ export interface OutlierPolicy {
   madSigmaMultiplier?: number;
   /** 最近 2 轮内有实质产物写入时的单次收尾宽限比例，默认 0.25（+25%） */
   recentWriteGrace?: number;
-  /** 单任务最多触发几次离群干净重置，默认 1（重置后仍超预算则放行跑完） */
+  /** 单任务首次超预算时触发受控全段提纯压缩的次数上限，默认 1（设为 0 则直接走硬重置） */
+  maxCompactions?: number;
+  /** 定制化压缩后收敛续跑的预算占同侪预算比例，默认 0.75 */
+  compactionBudgetRatio?: number;
+  /** 定制化压缩系统提示词；不填用 SDK 默认事实提纯提示词 */
+  compactionPrompt?: string;
+  /** 定制化压缩后的收敛接续 user 提示词；不填用 SDK 默认收敛提示词 */
+  continuationPrompt?: string;
+  /** 压缩续跑仍超预算后触发干净上下文硬重置的次数上限，默认 1 */
   maxResets?: number;
+  /** 压缩与硬重置均用尽后最后一次尝试的硬熔断预算倍数（相对同侪预算），默认 1.25 */
+  hardCapRatio?: number;
+}
+
+export interface ContextWatermarkContext {
+  percent: number;
+  usedTokens: number;
+  contextWindow: number;
+  thresholdPercent: number;
+  sessionName: string;
+  roleName: string;
+}
+
+export interface ContextWatermarkRule {
+  /** 触发水位百分比（0-100，例如 50、75） */
+  percent: number;
+  /** 通过 pi steer 注入的 user 提示词 */
+  message: string | ((ctx: ContextWatermarkContext) => string);
 }
 
 export interface PoolOptions {
@@ -148,6 +174,8 @@ export interface AgentRole {
   };
   /** 思考强度；不填用容量上模型串里的，再不填 "medium" */
   thinking?: ThinkingLevel;
+  /** 上下文水位线提醒规则：工具轮结束时按上下文占用比例经 pi steer 注入 user 消息（同一压缩周期内每档最多触发一次） */
+  contextWatermarks?: ContextWatermarkRule[];
 
   /**
    * 其余 pi 选项原样直通：excludeTools、settingsManager、cwd、systemPrompt、appendSystemPrompt、*Override 钩子……
@@ -446,6 +474,18 @@ export type RunEvent =
   | { type: "task:start"; taskId: string; pool: string; session: string; attempt: number; label?: string }
   | { type: "task:retry"; taskId: string; pool: string; attempt: number; reason: string }
   | {
+      type: "task:outlier-compact";
+      taskId: string;
+      pool: string;
+      session: string;
+      compactCount: number;
+      outputTokens: number;
+      budgetTokens: number;
+      nextBudgetTokens: number;
+      peerMedianTokens: number;
+      peerSamples: number;
+    }
+  | {
       type: "task:outlier-reset";
       taskId: string;
       pool: string;
@@ -456,6 +496,26 @@ export type RunEvent =
       peerMedianTokens: number;
       peerSamples: number;
       archivedFile?: string;
+    }
+  | {
+      type: "task:outlier-abort";
+      taskId: string;
+      pool: string;
+      session: string;
+      outputTokens: number;
+      budgetTokens: number;
+      peerMedianTokens: number;
+      peerSamples: number;
+    }
+  | {
+      type: "session:context-watermark";
+      session: string;
+      pool?: string;
+      taskId?: string;
+      thresholdPercent: number;
+      percent: number;
+      usedTokens: number;
+      contextWindow: number;
     }
   | { type: "task:end"; taskId: string; pool: string; status: "done" | "failed" | "aborted"; attempts: number; ms: number; error?: string }
   | { type: "artifact:write"; id: string; kind: string; state: string; prev?: string; by: ArtifactSource["by"]; pool?: string; version: number; changedFields?: string[] }
@@ -480,6 +540,17 @@ export class TaskFailed extends Error {
     this.name = "TaskFailed";
     this.taskId = taskId;
     this.attempts = attempts;
+  }
+}
+
+export class TaskOutlierExhausted extends TaskFailed {
+  readonly outputTokens: number;
+  readonly budgetTokens: number;
+  constructor(taskId: string, attempts: number, outputTokens: number, budgetTokens: number) {
+    super(taskId, attempts, `同侪消耗离群硬熔断（输出 ${outputTokens} > 封顶预算 ${budgetTokens}）`);
+    this.name = "TaskOutlierExhausted";
+    this.outputTokens = outputTokens;
+    this.budgetTokens = budgetTokens;
   }
 }
 

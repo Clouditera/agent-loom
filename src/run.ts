@@ -16,13 +16,14 @@ import { AgentBook } from "./agents.ts";
 import { ArtifactStore, type AttachInput, type CreateInput, type UpdateInput } from "./artifacts.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { acquireAll, Capacity, normalizeNeeds, PoolGate, type Permit } from "./sched.ts";
-import { DEFAULT_SUMMARY_PROMPT, type EntryLike } from "./serialize.ts";
+import { DEFAULT_SUMMARY_PROMPT, OUTLIER_CONTINUATION_PROMPT, type EntryLike } from "./serialize.ts";
 import { isValidSessionFile, Session, writeSessionFile, type OutlierCheckState, type OutlierTrigger, type SessionHost, type TrackFiles } from "./session.ts";
 import {
   RunStopped,
   SummaryFailed,
   TaskAborted,
   TaskFailed,
+  TaskOutlierExhausted,
   type AgentConfigs,
   type AgentRole,
   type AgentSpec,
@@ -126,6 +127,7 @@ interface TaskRecord {
   status?: "done" | "failed" | "aborted";
   endedAt?: number;
   outputTokens?: number;
+  outlierCompactions?: number;
   outlierResets?: number;
   error?: string;
 }
@@ -266,6 +268,7 @@ export class Run {
       trackFiles: this.trackFiles,
       emit: (e) => self.emit(e),
       summarize: (text, spec) => self.summarize(text, spec),
+      summarizeDirect: (model, thinking, sys, userText, sig) => self.summarizeDirect(model, thinking, sys, userText, sig),
       findSession: (name) => self.findSession(name),
       reopenSession: (name, role, fallbackParent) => self.reopenSession(name, role, fallbackParent),
       createSessionFile: (name, entries, parentFile, overwrite) => self.createSessionFile(name, entries, parentFile, overwrite),
@@ -611,14 +614,36 @@ export class Run {
     }
   }
 
-  private async completeWithRetry(model: Model<any>, system: string, user: string, maxTokens: number, reasoning?: ThinkingLevel): Promise<string> {
+  /** @internal 直接复用当前任务已持有的模型容量许可生成定制压缩摘要（零额外容量申请，彻底避免单并发自死锁） */
+  async summarizeDirect(
+    model: Model<any>,
+    thinking: ThinkingLevel | undefined,
+    systemPrompt: string,
+    userText: string,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const summaryModel = withPriorityHeader(model, SUMMARY_PRIORITY, { stage: "outlier-compact" });
+    const maxTokens = summaryModel.maxTokens > 0 ? Math.min(summaryModel.maxTokens, 24_000) : 12_000;
+    const reasoning = summaryModel.reasoning && thinking && thinking !== "off" ? thinking : undefined;
+    return this.completeWithRetry(summaryModel, systemPrompt, userText, maxTokens, reasoning, signal);
+  }
+
+  private async completeWithRetry(
+    model: Model<any>,
+    system: string,
+    user: string,
+    maxTokens: number,
+    reasoning?: ThinkingLevel,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const effSignal = signal ? anySignal([signal, this.abortSignal]) : this.abortSignal;
     let last = "";
     const maxAttempts = SUMMARY_RETRY_BASE_MS.length + 1;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       const msg = await this.modelRuntime.completeSimple(
         model,
         { systemPrompt: system, messages: [{ role: "user", content: user, timestamp: Date.now() }] },
-        { maxTokens, reasoning: reasoning as never, signal: this.abortSignal },
+        { maxTokens, reasoning: reasoning as never, signal: effSignal },
       );
       if (msg.stopReason !== "error" && msg.stopReason !== "aborted") {
         return msg.content.filter((c) => c.type === "text").map((c) => (c as { text: string }).text).join("").trim();
@@ -628,7 +653,7 @@ export class Run {
       if (attempt < maxAttempts) {
         const base = parseRetryAfterMs(last) ?? SUMMARY_RETRY_BASE_MS[attempt - 1] ?? 12_000;
         const waitMs = isTransientSummaryError(last) ? Math.round(base * (0.85 + Math.random() * 0.3)) : 1_000;
-        await sleepAbortable(waitMs, this.abortSignal);
+        await sleepAbortable(waitMs, effSignal);
       }
     }
     throw new Error(`摘要模型调用失败：${last}`);
@@ -764,18 +789,28 @@ interface ResolvedOutlierPolicy {
   medianMultiplier: number;
   madSigmaMultiplier: number;
   recentWriteGrace: number;
+  maxCompactions: number;
+  compactionBudgetRatio: number;
+  compactionPrompt?: string;
+  continuationPrompt?: string;
   maxResets: number;
+  hardCapRatio: number;
 }
 
 function resolveOutlierPolicy(spec?: boolean | OutlierPolicy): ResolvedOutlierPolicy | undefined {
   if (!spec) return undefined;
   const o = spec === true ? {} : spec;
   return {
-    minSamples: Math.max(2, Math.floor(o.minSamples ?? 5)),
+    minSamples: Math.max(2, Math.floor(o.minSamples ?? 4)),
     medianMultiplier: Math.max(1.5, o.medianMultiplier ?? 4),
     madSigmaMultiplier: Math.max(1, o.madSigmaMultiplier ?? 5),
     recentWriteGrace: Math.max(0, o.recentWriteGrace ?? 0.25),
-    maxResets: Math.max(1, Math.floor(o.maxResets ?? 1)),
+    maxCompactions: Math.max(0, Math.floor(o.maxCompactions ?? 1)),
+    compactionBudgetRatio: Math.max(0.25, o.compactionBudgetRatio ?? 0.75),
+    compactionPrompt: o.compactionPrompt,
+    continuationPrompt: o.continuationPrompt,
+    maxResets: Math.max(0, Math.floor(o.maxResets ?? 1)),
+    hardCapRatio: Math.max(0.5, o.hardCapRatio ?? 1.25),
   };
 }
 
@@ -797,7 +832,9 @@ export class Pool {
   private gate: PoolGate;
   private outlier?: ResolvedOutlierPolicy;
   private peerOutputs: number[] = [];
+  private outlierCompactionsTotal = 0;
   private outlierResetsTotal = 0;
+  private outlierAbortsTotal = 0;
   private consumers: Array<{ reads: ArtifactSelector; report: ConsumeReport; active: number }> = [];
 
   /** @internal 用 run.pool() */
@@ -890,44 +927,61 @@ export class Pool {
       const priorEntries = this.outlier ? session.snapshotPreTaskEntries() : [];
       session.current = { taskId, attempt: 0, pool: this.name, item: lane?.item, written: [] };
 
+      let outlierCompactions = 0;
       let outlierResets = 0;
+      let cumulativeOutputTokens = 0;
+      let useContinuationPrompt = false;
       for (let attempt = 1; attempt <= maxAttempts; ) {
         rec.attempt = attempt;
         session.current.attempt = attempt;
         let graceGranted = false;
-        const checkOutlier =
-          this.outlier && outlierResets < this.outlier.maxResets
-            ? (st: OutlierCheckState): OutlierTrigger | undefined => {
-                if (st.inToolExecution) return undefined;
-                const base = this.computeOutlierBaseline();
-                if (!base) return undefined;
-                let effectiveBudget = base.budget;
-                if (graceGranted) {
-                  effectiveBudget = Math.ceil(base.budget * (1 + this.outlier!.recentWriteGrace));
-                } else if (st.liveOutputTokens > base.budget && st.recentWrite && this.outlier!.recentWriteGrace > 0) {
-                  graceGranted = true;
-                  effectiveBudget = Math.ceil(base.budget * (1 + this.outlier!.recentWriteGrace));
-                }
-                if (st.liveOutputTokens <= effectiveBudget) return undefined;
-                return {
-                  liveOutputTokens: st.liveOutputTokens,
-                  budgetTokens: effectiveBudget,
-                  peerMedianTokens: base.median,
-                  peerSamples: base.samples,
-                };
+        const checkOutlier = this.outlier
+          ? (st: OutlierCheckState): OutlierTrigger | undefined => {
+              if (st.inToolExecution) return undefined;
+              const base = this.computeOutlierBaseline();
+              if (!base) return undefined;
+              const budgetScale = useContinuationPrompt
+                ? this.outlier!.compactionBudgetRatio
+                : outlierCompactions < this.outlier!.maxCompactions || outlierResets < this.outlier!.maxResets
+                  ? 1
+                  : this.outlier!.hardCapRatio;
+              const stageBudget = Math.ceil(base.budget * budgetScale);
+              let effectiveBudget = stageBudget;
+              if (graceGranted) {
+                effectiveBudget = Math.ceil(stageBudget * (1 + this.outlier!.recentWriteGrace));
+              } else if (st.liveOutputTokens > stageBudget && st.recentWrite && this.outlier!.recentWriteGrace > 0) {
+                graceGranted = true;
+                effectiveBudget = Math.ceil(stageBudget * (1 + this.outlier!.recentWriteGrace));
               }
-            : undefined;
+              if (st.liveOutputTokens <= effectiveBudget) return undefined;
+              return {
+                liveOutputTokens: st.liveOutputTokens,
+                budgetTokens: effectiveBudget,
+                peerMedianTokens: base.median,
+                peerSamples: base.samples,
+              };
+            }
+          : undefined;
 
-        const text = attempt === 1 ? this.withHint(prompt, session, opts) : (opts.retry?.retryPrompt ?? defaultRetryPrompt)(lastErr, attempt, prompt);
+        const text = useContinuationPrompt
+          ? (this.outlier?.continuationPrompt ?? OUTLIER_CONTINUATION_PROMPT)
+          : attempt === 1
+            ? this.withHint(prompt, session, opts)
+            : (opts.retry?.retryPrompt ?? defaultRetryPrompt)(lastErr, attempt, prompt);
         session.appendCycle({ phase: "start", taskId, attempt, session: session.name, label: opts.label, prompt: text.slice(0, 400) });
         run.emit({ type: "task:start", taskId, pool: this.name, session: session.name, attempt, label: opts.label });
         const r = await session.promptOnce(text, { signal, timeoutMs: opts.timeoutMs, checkOutlier });
+        cumulativeOutputTokens += r.outputTokens;
         if (r.ok) {
           session.appendCycle({ phase: "end", taskId, attempt, session: session.name, status: "done" });
           status = "done";
-          rec.outputTokens = r.outputTokens;
+          rec.outputTokens = cumulativeOutputTokens;
+          if (outlierCompactions > 0) rec.outlierCompactions = outlierCompactions;
           if (outlierResets > 0) rec.outlierResets = outlierResets;
-          this.recordPeerOutput(r.outputTokens);
+          // 仅未经历离群干预的正常完成样本计入同侪基线，防止压缩后短尾拉低同侪中位数
+          if (outlierCompactions === 0 && outlierResets === 0) {
+            this.recordPeerOutput(r.outputTokens);
+          }
           const written = [...new Set(session.current.written)];
           return {
             taskId,
@@ -943,28 +997,80 @@ export class Pool {
           status = "aborted";
           throw new TaskAborted(taskId);
         }
-        if (r.outlier && this.outlier && outlierResets < this.outlier.maxResets) {
-          const reason = `同侪消耗离群重置（输出 ${r.outlier.liveOutputTokens} > 预算 ${r.outlier.budgetTokens}，同侪中位数 ${r.outlier.peerMedianTokens}，样本 ${r.outlier.peerSamples}）`;
-          session.appendCycle({ phase: "end", taskId, attempt, session: session.name, status: "aborted", error: reason });
-          outlierResets++;
-          this.outlierResetsTotal++;
-          rec.outlierResets = outlierResets;
-          const archivedFile = await session.resetForOutlier(`${taskId}-outlier${outlierResets}`, priorEntries);
-          await session.ensureAgent(taskModel, taskThinking);
+        if (r.outlier && this.outlier) {
+          if (outlierCompactions < this.outlier.maxCompactions) {
+            const reason = `同侪消耗离群定制压缩（输出 ${r.outlier.liveOutputTokens} > 预算 ${r.outlier.budgetTokens}，同侪中位数 ${r.outlier.peerMedianTokens}，样本 ${r.outlier.peerSamples}）`;
+            session.appendCycle({ phase: "end", taskId, attempt, session: session.name, status: "aborted", error: reason });
+            outlierCompactions++;
+            this.outlierCompactionsTotal++;
+            rec.outlierCompactions = outlierCompactions;
+            await session.compactForOutlier({
+              taskId,
+              model: taskModel,
+              thinking: taskThinking,
+              prompt: this.outlier.compactionPrompt,
+              signal,
+            });
+            await session.ensureAgent(taskModel, taskThinking);
+            const baseNow = this.computeOutlierBaseline();
+            const nextBudgetTokens = Math.ceil((baseNow?.budget ?? r.outlier.budgetTokens) * this.outlier.compactionBudgetRatio);
+            run.emit({
+              type: "task:outlier-compact",
+              taskId,
+              pool: this.name,
+              session: session.name,
+              compactCount: outlierCompactions,
+              outputTokens: r.outlier.liveOutputTokens,
+              budgetTokens: r.outlier.budgetTokens,
+              nextBudgetTokens,
+              peerMedianTokens: r.outlier.peerMedianTokens,
+              peerSamples: r.outlier.peerSamples,
+            });
+            useContinuationPrompt = true;
+            attempt = 1;
+            continue;
+          }
+          if (outlierResets < this.outlier.maxResets) {
+            const reason = `同侪消耗离群重置（输出 ${r.outlier.liveOutputTokens} > 预算 ${r.outlier.budgetTokens}，同侪中位数 ${r.outlier.peerMedianTokens}，样本 ${r.outlier.peerSamples}）`;
+            session.appendCycle({ phase: "end", taskId, attempt, session: session.name, status: "aborted", error: reason });
+            outlierResets++;
+            this.outlierResetsTotal++;
+            rec.outlierResets = outlierResets;
+            useContinuationPrompt = false;
+            // 若该轮在定制压缩前未写入新产物，连同本任务期间的内存写入记录保持原状（SQLite 已去重落盘）
+            const archivedFile = await session.resetForOutlier(`${taskId}-outlier${outlierResets}`, priorEntries);
+            await session.ensureAgent(taskModel, taskThinking);
+            run.emit({
+              type: "task:outlier-reset",
+              taskId,
+              pool: this.name,
+              session: session.name,
+              resetCount: outlierResets,
+              outputTokens: r.outlier.liveOutputTokens,
+              budgetTokens: r.outlier.budgetTokens,
+              peerMedianTokens: r.outlier.peerMedianTokens,
+              peerSamples: r.outlier.peerSamples,
+              ...(archivedFile ? { archivedFile } : {}),
+            });
+            attempt = 1;
+            continue;
+          }
+          const abortReason = `同侪消耗离群硬熔断（输出 ${r.outlier.liveOutputTokens} > 封顶预算 ${r.outlier.budgetTokens}，同侪中位数 ${r.outlier.peerMedianTokens}，样本 ${r.outlier.peerSamples}）`;
+          session.appendCycle({ phase: "end", taskId, attempt, session: session.name, status: "failed", error: abortReason });
+          this.outlierAbortsTotal++;
+          rec.outputTokens = cumulativeOutputTokens;
           run.emit({
-            type: "task:outlier-reset",
+            type: "task:outlier-abort",
             taskId,
             pool: this.name,
             session: session.name,
-            resetCount: outlierResets,
             outputTokens: r.outlier.liveOutputTokens,
             budgetTokens: r.outlier.budgetTokens,
             peerMedianTokens: r.outlier.peerMedianTokens,
             peerSamples: r.outlier.peerSamples,
-            ...(archivedFile ? { archivedFile } : {}),
           });
-          attempt = 1;
-          continue;
+          lastErr = abortReason;
+          throw new TaskOutlierExhausted(taskId, attempt, r.outlier.liveOutputTokens, r.outlier.budgetTokens);
         }
         session.appendCycle({ phase: "end", taskId, attempt, session: session.name, status: "failed", error: r.error });
         lastErr = r.error ?? "未知错误";
@@ -1106,7 +1212,9 @@ export class Pool {
         ? {
             outlier: {
               samples: this.peerOutputs.length,
+              compactions: this.outlierCompactionsTotal,
               resets: this.outlierResetsTotal,
+              aborts: this.outlierAbortsTotal,
               ...(baseline ? { medianTokens: baseline.median, budgetTokens: baseline.budget } : {}),
             },
           }

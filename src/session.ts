@@ -31,8 +31,8 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { ArtifactStore } from "./artifacts.ts";
-import { CYCLE_TYPE, DIGEST_TYPE, cycleData, DEFAULT_SUMMARY_PROMPT, serializeSegment, type CycleData, type EntryLike } from "./serialize.ts";
-import type { AgentRole, ArtifactSource, AssetPath, AttachmentKind, ContextAsset, Digest, DuplicatePolicy, ForkOptions, InheritPlan, PiAgentOptions, PiResourceOptions, RunEvent, RunningTaskPolicy, SummarySpec, TakeMode, TaskView, ThinkingLevel } from "./types.ts";
+import { CYCLE_TYPE, DIGEST_TYPE, cycleData, DEFAULT_SUMMARY_PROMPT, OUTLIER_COMPACTION_PROMPT, serializeSegment, type CycleData, type EntryLike } from "./serialize.ts";
+import type { AgentRole, ArtifactSource, AssetPath, AttachmentKind, ContextAsset, ContextWatermarkRule, Digest, DuplicatePolicy, ForkOptions, InheritPlan, PiAgentOptions, PiResourceOptions, RunEvent, RunningTaskPolicy, SummarySpec, TakeMode, TaskView, ThinkingLevel } from "./types.ts";
 import { ArtifactConflictError, ArtifactError } from "./types.ts";
 import { clip, hashText, Mutex, sha256 } from "./util.ts";
 
@@ -56,6 +56,7 @@ export interface SessionHost {
   trackFiles: TrackFiles[];
   emit(e: RunEvent): void;
   summarize(text: string, spec: SummarySpec): Promise<string>;
+  summarizeDirect(model: Model<any>, thinking: ThinkingLevel | undefined, systemPrompt: string, userText: string, signal?: AbortSignal): Promise<string>;
   findSession(name: string): Session | undefined;
   reopenSession(name: string, role: AgentRole, fallbackParent?: string): Session | undefined;
   createSessionFile(name: string, entries: EntryLike[], parentFile?: string, overwrite?: boolean): string;
@@ -101,6 +102,7 @@ export class Session {
   private agentModelKey?: string;
   private unsubscribe?: () => void;
   private pendingArgs = new Map<string, Record<string, unknown>>();
+  private firedWatermarks = new Set<number>();
 
   private constructor(host: SessionHost, name: string, role: AgentRole, file: string, parent?: string) {
     this.host = host;
@@ -400,11 +402,14 @@ export class Session {
         noThemes: true,
         noContextFiles: true,
         appendSystemPrompt: pi.appendSystemPrompt ?? [],
-        // 只用声明的资产
+        // 只用声明的资产 + SDK 内置上下文治理扩展（水位线 steer 与自动压缩账本注入）
         additionalSkillPaths: skills,
         additionalPromptTemplatePaths: prompts,
         additionalExtensionPaths: extPaths,
-        extensionFactories: extensions.filter((e): e is ExtensionFactory => typeof e === "function"),
+        extensionFactories: [
+          this.makeGovernanceExtension(),
+          ...extensions.filter((e): e is ExtensionFactory => typeof e === "function"),
+        ],
         agentsFilesOverride: () => (userAgents ? userAgents(declaredContext) : declaredContext),
         systemPrompt: ownBase ? pi.systemPrompt : system,
         appendSystemPromptOverride:
@@ -449,9 +454,110 @@ export class Session {
     return this.branch().filter(isRawCopyable).map((e) => structuredClone(e));
   }
 
+  /** @internal 从 SQLite 提取当前会话已持久化的产物账本，供离群定制压缩和常规自动压缩注入，消除压缩失忆 */
+  formatPersistedArtifactsLedger(): string {
+    const ids = new Set<string>();
+    if (this.current?.item) ids.add(this.current.item);
+    for (const id of this.current?.written ?? []) ids.add(id);
+    try {
+      const rows = this.host.artifacts
+        .db()
+        .prepare(
+          "SELECT DISTINCT artifact_id FROM artifact_events WHERE json_extract(actor_json, '$.sessionId') = ? AND kind NOT LIKE 'sdk:%' ORDER BY seq ASC",
+        )
+        .all(this.name) as Array<{ artifact_id?: string }>;
+      for (const r of rows) {
+        if (typeof r.artifact_id === "string" && r.artifact_id) ids.add(r.artifact_id);
+      }
+    } catch {
+      /* 事件表查询异常时退化使用内存 written 列表 */
+    }
+    if (ids.size === 0) return "";
+    const lines: string[] = [];
+    for (const id of ids) {
+      const a = this.host.artifacts.get(id);
+      if (!a || a.kind.startsWith("sdk:")) continue;
+      const isTarget = this.current?.item === a.id;
+      const tag = isTarget ? "当前处理目标" : "已落盘";
+      lines.push(`- [${tag} · ${a.kind}] ${a.id}（state=${a.state}, v${a.version}）${a.title ? `：${clip(a.title, 120)}` : ""}`);
+      for (const [fieldKey, fieldVal] of Object.entries(a.fields ?? {})) {
+        if (!Array.isArray(fieldVal) || fieldVal.length === 0) continue;
+        const first = fieldVal[0];
+        if (!first || typeof first !== "object" || Array.isArray(first)) continue;
+        const rec = first as Record<string, unknown>;
+        if (!("id" in rec) && !("topic" in rec) && !("title" in rec)) continue;
+        const items = fieldVal.slice(0, 30).map((raw) => {
+          const item = (raw ?? {}) as Record<string, unknown>;
+          const itemId = typeof item.id === "string" ? item.id : "";
+          const label = typeof item.topic === "string" ? item.topic : typeof item.title === "string" ? item.title : "";
+          return [itemId, clip(label, 60)].filter(Boolean).join(":");
+        }).filter(Boolean);
+        if (items.length > 0) {
+          lines.push(`  - 已持久化 ${fieldKey}（共 ${fieldVal.length} 项）：${items.join("；")}${fieldVal.length > 30 ? " …" : ""}`);
+        }
+      }
+    }
+    if (lines.length === 0) return "";
+    return `## 系统已持久化产物账本（已安全写入 SQLite，请勿重复创建或重新提交）\n${lines.join("\n")}`;
+  }
+
+  /** @internal 离群受控全段提纯压缩：剥离历史 <thinking> 与死循环试错，注入 SQLite 产物账本并落盘为 compaction 检查点 */
+  async compactForOutlier(opts: {
+    taskId: string;
+    model: Model<any>;
+    thinking?: ThinkingLevel;
+    prompt?: string;
+    signal?: AbortSignal;
+  }): Promise<{ summary: string; tokensBefore: number }> {
+    const tokensBefore = this.contextUsage()?.tokens ?? 0;
+    await this.dispose();
+    this.firedWatermarks.clear();
+
+    const seg = this.segment(opts.taskId);
+    const branch = this.branch();
+    const priorCompactions = branch.filter((e) => e.type === "compaction");
+    const latestPriorSummary = priorCompactions.length > 0 ? String(priorCompactions.at(-1)?.summary ?? "").trim() : "";
+    const rawFactHistory = serializeSegment(seg, "all", {
+      includeThinking: false,
+      maxToolResultChars: 1600,
+      maxTextChars: 3000,
+    });
+    const ledger = this.formatPersistedArtifactsLedger();
+    const userInput = [
+      ...(ledger ? [ledger] : ["## 系统已持久化产物账本\n（当前尚未写入任何产物）"]),
+      ...(latestPriorSummary ? [`## 前序检查点摘要\n${clip(latestPriorSummary, 6000)}`] : []),
+      `## 本任务执行事实记录（已剥离思考推演）\n${clip(rawFactHistory || "（无记录）", 90_000)}`,
+    ].join("\n\n---\n\n");
+
+    const distilled = await this.host.summarizeDirect(
+      opts.model,
+      opts.thinking,
+      opts.prompt ?? OUTLIER_COMPACTION_PROMPT,
+      userInput,
+      opts.signal,
+    );
+    const finalSummary = ledger && !distilled.includes("已持久化")
+      ? `${ledger}\n\n---\n\n${distilled}`
+      : distilled;
+
+    // firstKeptEntryId 传 undefined → SessionManager.appendCompaction 自动指向当前 compaction 自身 ID，
+    // 从而在投影中保留 0 条压缩前污染原文，同时 JSONL 原始历史完整保留供前端与取证查看。
+    this.sm.appendCompaction(
+      finalSummary,
+      undefined as unknown as string,
+      tokensBefore,
+      { reason: "outlier", taskId: opts.taskId },
+      true,
+    );
+    this.sm = SessionManager.open(this.file, join(this.host.workdir, "sessions"), this.host.cwd);
+    this.host.emit({ type: "summary", session: this.name, tasks: [opts.taskId], mode: "compress", reused: false });
+    return { summary: finalSummary, tokensBefore };
+  }
+
   /** @internal 离群消耗重置：归档污染会话文件，重建干净会话文件（或回退到任务前快照） */
   async resetForOutlier(archiveTag: string, restoreEntries: EntryLike[] = []): Promise<string | undefined> {
     await this.dispose();
+    this.firedWatermarks.clear();
     let archived: string | undefined;
     if (existsSync(this.file)) {
       const archiveDir = join(this.host.workdir, "sessions-archive");
@@ -667,6 +773,74 @@ export class Session {
   private source(by: ArtifactSource["by"]): ArtifactSource {
     const c = this.current;
     return { runId: this.host.runId, by, sessionId: this.name, taskId: c?.taskId, attempt: c?.attempt, pool: c?.pool, item: c?.item };
+  }
+
+  /** SDK 内置上下文治理扩展：① 工具轮结束按水位线经 pi steer 注入 user 提示；② 常规自动压缩后重置水位并补充 SQLite 已落盘产物账本 */
+  private makeGovernanceExtension(): ExtensionFactory {
+    return (pi) => {
+      pi.on("session_compact", async (event) => {
+        this.firedWatermarks.clear();
+        if (!event.fromExtension) {
+          const ledger = this.formatPersistedArtifactsLedger();
+          if (ledger) {
+            pi.sendMessage(
+              { customType: "sdk.persisted_ledger", content: ledger, display: false },
+              { triggerTurn: false, deliverAs: "nextTurn" },
+            );
+          }
+        }
+      });
+
+      pi.on("turn_end", async (event, ctx) => {
+        const rules: ContextWatermarkRule[] | undefined = this.role.contextWatermarks;
+        if (!rules || rules.length === 0) return;
+        if (event.outcome !== "completed") return;
+        // 仅在本轮执行了工具调用（即将进入下一轮模型请求）时注入 steer；若模型已自然收尾结束则不唤醒
+        if (!Array.isArray(event.toolResults) || event.toolResults.length === 0) return;
+
+        const usage = ctx.getContextUsage();
+        if (!usage || usage.tokens === null || usage.percent === null || usage.contextWindow <= 0) return;
+
+        const sorted = [...rules]
+          .filter((r) => Number.isFinite(r.percent) && r.percent > 0 && r.percent < 100)
+          .sort((a, b) => a.percent - b.percent);
+        const crossed = sorted.filter((r) => usage.percent! >= r.percent && !this.firedWatermarks.has(r.percent));
+        if (crossed.length === 0) return;
+
+        for (const r of crossed) this.firedWatermarks.add(r.percent);
+        const top = crossed.at(-1)!;
+        const pct = Math.round(usage.percent * 10) / 10;
+        const used = Math.round(usage.tokens);
+        const text =
+          typeof top.message === "function"
+            ? top.message({
+                percent: pct,
+                usedTokens: used,
+                contextWindow: usage.contextWindow,
+                thresholdPercent: top.percent,
+                sessionName: this.name,
+                roleName: this.role.name,
+              })
+            : top.message;
+        if (!text.trim()) return;
+
+        if (this.agent) {
+          await this.agent.steer(text, undefined, { source: "extension" });
+        } else {
+          pi.sendUserMessage(text, { deliverAs: "steer", expandPromptTemplates: false });
+        }
+        this.host.emit({
+          type: "session:context-watermark",
+          session: this.name,
+          pool: this.current?.pool,
+          taskId: this.current?.taskId,
+          thresholdPercent: top.percent,
+          percent: pct,
+          usedTokens: used,
+          contextWindow: usage.contextWindow,
+        });
+      });
+    };
   }
 
   /** 工具钩子：write / edit 落进登记目录的文件 → 自动登记（文件引用 + 哈希 + 来源） */
