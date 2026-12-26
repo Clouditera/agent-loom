@@ -13,7 +13,7 @@
  * 并发铁律：同一会话同一时刻只有一个 Task 在写（lock）。要并发 → fork 成不同会话。
  */
 
-import { readFileSync, writeFileSync, existsSync, renameSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync, existsSync, renameSync } from "node:fs";
 import { relative, resolve, sep, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -39,8 +39,8 @@ import {
   type RecoveryPolicy,
   type TurnMessageLike,
 } from "./recovery.ts";
-import { CYCLE_TYPE, DIGEST_TYPE, cycleData, DEFAULT_SUMMARY_PROMPT, serializeSegment, type CycleData, type EntryLike } from "./serialize.ts";
-import type { AgentRole, ArtifactSource, AssetPath, AttachmentKind, ContextAsset, Digest, DuplicatePolicy, ForkOptions, InheritPlan, PiAgentOptions, PiResourceOptions, RunEvent, RunningTaskPolicy, SummarySpec, TakeMode, TaskView, ThinkingLevel } from "./types.ts";
+import { CYCLE_TYPE, DIGEST_TYPE, cycleData, DEFAULT_SUMMARY_PROMPT, OUTLIER_COMPACTION_PROMPT, serializeSegment, type CycleData, type EntryLike } from "./serialize.ts";
+import type { AgentRole, ArtifactSource, AssetPath, AttachmentKind, ContextAsset, ContextWatermarkRule, Digest, DuplicatePolicy, ForkOptions, InheritPlan, PiAgentOptions, PiResourceOptions, RunEvent, RunningTaskPolicy, SummarySpec, TakeMode, TaskView, ThinkingLevel } from "./types.ts";
 import { ArtifactConflictError, ArtifactError } from "./types.ts";
 import { clip, hashText, Mutex, sha256 } from "./util.ts";
 
@@ -65,17 +65,34 @@ export interface SessionHost {
   trackFiles: TrackFiles[];
   emit(e: RunEvent): void;
   summarize(text: string, spec: SummarySpec): Promise<string>;
+  summarizeDirect(model: Model<any>, thinking: ThinkingLevel | undefined, systemPrompt: string, userText: string, signal?: AbortSignal): Promise<string>;
   findSession(name: string): Session | undefined;
   reopenSession(name: string, role: AgentRole, fallbackParent?: string): Session | undefined;
   createSessionFile(name: string, entries: EntryLike[], parentFile?: string, overwrite?: boolean): string;
   registerSession(s: Session): void;
 }
 
+export interface OutlierTrigger {
+  liveOutputTokens: number;
+  budgetTokens: number;
+  peerMedianTokens: number;
+  peerSamples: number;
+}
+
+export interface OutlierCheckState {
+  liveOutputTokens: number;
+  completedTurns: number;
+  recentWrite: boolean;
+  inToolExecution: boolean;
+}
+
 export interface PromptOutcome {
   ok: boolean;
   output: string;
+  outputTokens: number;
   error?: string;
   aborted?: boolean;
+  outlier?: OutlierTrigger;
   /** false = 确定性失败或语义恢复已耗尽，外层 Pool 不应盲目重跑 */
   retryable?: boolean;
 }
@@ -83,7 +100,7 @@ export interface PromptOutcome {
 export class Session {
   readonly name: string;
   readonly file: string;
-  readonly role: AgentRole;
+  role: AgentRole;
   readonly parent?: string;
   /** 同一会话同一时刻只允许一个 Task */
   readonly lock = new Mutex();
@@ -96,6 +113,7 @@ export class Session {
   private agentModelKey?: string;
   private unsubscribe?: () => void;
   private pendingArgs = new Map<string, Record<string, unknown>>();
+  private firedWatermarks = new Set<number>();
   private recoveryCount = 0;
 
   private constructor(host: SessionHost, name: string, role: AgentRole, file: string, parent?: string) {
@@ -297,8 +315,8 @@ export class Session {
   /** @internal */
   async ensureAgent(model: Model<any>, thinking: ThinkingLevel): Promise<AgentSession> {
     const baseKey = `${model.provider}/${model.id}`;
-    const priorityHeader = model.headers?.["x-loom-priority"] ?? "";
-    const key = priorityHeader ? `${baseKey}#${priorityHeader}` : baseKey;
+    const loomHeaderSig = [model.headers?.["x-loom-priority"], model.headers?.["x-loom-stage"], model.headers?.["x-loom-node"]].filter(Boolean).join("|");
+    const key = loomHeaderSig ? `${baseKey}#${loomHeaderSig}` : baseKey;
     if (!this.agent) {
       const pi = await this.piOptions(model);
       const cwd = pi.cwd ?? this.host.cwd;
@@ -396,11 +414,14 @@ export class Session {
         noThemes: true,
         noContextFiles: true,
         appendSystemPrompt: pi.appendSystemPrompt ?? [],
-        // 只用声明的资产
+        // 只用声明的资产 + SDK 内置上下文治理扩展（水位线 steer 与自动压缩账本注入）
         additionalSkillPaths: skills,
         additionalPromptTemplatePaths: prompts,
         additionalExtensionPaths: extPaths,
-        extensionFactories: extensions.filter((e): e is ExtensionFactory => typeof e === "function"),
+        extensionFactories: [
+          this.makeGovernanceExtension(),
+          ...extensions.filter((e): e is ExtensionFactory => typeof e === "function"),
+        ],
         agentsFilesOverride: () => (userAgents ? userAgents(declaredContext) : declaredContext),
         systemPrompt: ownBase ? pi.systemPrompt : system,
         appendSystemPromptOverride:
@@ -440,8 +461,134 @@ export class Session {
     return this.sm.appendCustomEntry(CYCLE_TYPE, data);
   }
 
-  /** @internal 发一次提示词，等这一轮彻底结束；内置 L3 截断/仅思考空转续推，模型错误不抛 */
-  async promptOnce(text: string, opts: { signal?: AbortSignal; timeoutMs?: number }): Promise<PromptOutcome> {
+  /** @internal 截取当前会话在本次任务启动前的可继承条目快照（供离群重置时回退到任务前基线） */
+  snapshotPreTaskEntries(): EntryLike[] {
+    return this.branch().filter(isRawCopyable).map((e) => structuredClone(e));
+  }
+
+  /** @internal 从 SQLite 提取当前会话已持久化的产物账本，供离群定制压缩和常规自动压缩注入，消除压缩失忆 */
+  formatPersistedArtifactsLedger(): string {
+    const ids = new Set<string>();
+    if (this.current?.item) ids.add(this.current.item);
+    for (const id of this.current?.written ?? []) ids.add(id);
+    try {
+      const rows = this.host.artifacts
+        .db()
+        .prepare(
+          "SELECT DISTINCT artifact_id FROM artifact_events WHERE json_extract(actor_json, '$.sessionId') = ? AND kind NOT LIKE 'sdk:%' ORDER BY seq ASC",
+        )
+        .all(this.name) as Array<{ artifact_id?: string }>;
+      for (const r of rows) {
+        if (typeof r.artifact_id === "string" && r.artifact_id) ids.add(r.artifact_id);
+      }
+    } catch {
+      /* 事件表查询异常时退化使用内存 written 列表 */
+    }
+    if (ids.size === 0) return "";
+    const lines: string[] = [];
+    for (const id of ids) {
+      const a = this.host.artifacts.get(id);
+      if (!a || a.kind.startsWith("sdk:")) continue;
+      const isTarget = this.current?.item === a.id;
+      const tag = isTarget ? "当前处理目标" : "已落盘";
+      lines.push(`- [${tag} · ${a.kind}] ${a.id}（state=${a.state}, v${a.version}）${a.title ? `：${clip(a.title, 120)}` : ""}`);
+      for (const [fieldKey, fieldVal] of Object.entries(a.fields ?? {})) {
+        if (!Array.isArray(fieldVal) || fieldVal.length === 0) continue;
+        const first = fieldVal[0];
+        if (!first || typeof first !== "object" || Array.isArray(first)) continue;
+        const rec = first as Record<string, unknown>;
+        if (!("id" in rec) && !("topic" in rec) && !("title" in rec)) continue;
+        const items = fieldVal.slice(0, 30).map((raw) => {
+          const item = (raw ?? {}) as Record<string, unknown>;
+          const itemId = typeof item.id === "string" ? item.id : "";
+          const label = typeof item.topic === "string" ? item.topic : typeof item.title === "string" ? item.title : "";
+          return [itemId, clip(label, 60)].filter(Boolean).join(":");
+        }).filter(Boolean);
+        if (items.length > 0) {
+          lines.push(`  - 已持久化 ${fieldKey}（共 ${fieldVal.length} 项）：${items.join("；")}${fieldVal.length > 30 ? " …" : ""}`);
+        }
+      }
+    }
+    if (lines.length === 0) return "";
+    return `## 系统已持久化产物账本（已安全写入 SQLite，请勿重复创建或重新提交）\n${lines.join("\n")}`;
+  }
+
+  /** @internal 离群受控全段提纯压缩：剥离历史 <thinking> 与死循环试错，注入 SQLite 产物账本并落盘为 compaction 检查点 */
+  async compactForOutlier(opts: {
+    taskId: string;
+    model: Model<any>;
+    thinking?: ThinkingLevel;
+    prompt?: string;
+    signal?: AbortSignal;
+  }): Promise<{ summary: string; tokensBefore: number }> {
+    const tokensBefore = this.contextUsage()?.tokens ?? 0;
+    await this.dispose();
+    this.firedWatermarks.clear();
+
+    const seg = this.segment(opts.taskId);
+    const branch = this.branch();
+    const priorCompactions = branch.filter((e) => e.type === "compaction");
+    const latestPriorSummary = priorCompactions.length > 0 ? String(priorCompactions.at(-1)?.summary ?? "").trim() : "";
+    const rawFactHistory = serializeSegment(seg, "all", {
+      includeThinking: false,
+      maxToolResultChars: 1600,
+      maxTextChars: 3000,
+    });
+    const ledger = this.formatPersistedArtifactsLedger();
+    const userInput = [
+      ...(ledger ? [ledger] : ["## 系统已持久化产物账本\n（当前尚未写入任何产物）"]),
+      ...(latestPriorSummary ? [`## 前序检查点摘要\n${clip(latestPriorSummary, 6000)}`] : []),
+      `## 本任务执行事实记录（已剥离思考推演）\n${clip(rawFactHistory || "（无记录）", 90_000)}`,
+    ].join("\n\n---\n\n");
+
+    const distilled = await this.host.summarizeDirect(
+      opts.model,
+      opts.thinking,
+      opts.prompt ?? OUTLIER_COMPACTION_PROMPT,
+      userInput,
+      opts.signal,
+    );
+    const finalSummary = ledger && !distilled.includes("已持久化")
+      ? `${ledger}\n\n---\n\n${distilled}`
+      : distilled;
+
+    // firstKeptEntryId 传 undefined → SessionManager.appendCompaction 自动指向当前 compaction 自身 ID，
+    // 从而在投影中保留 0 条压缩前污染原文，同时 JSONL 原始历史完整保留供前端与取证查看。
+    this.sm.appendCompaction(
+      finalSummary,
+      undefined as unknown as string,
+      tokensBefore,
+      { reason: "outlier", taskId: opts.taskId },
+      true,
+    );
+    this.sm = SessionManager.open(this.file, join(this.host.workdir, "sessions"), this.host.cwd);
+    this.host.emit({ type: "summary", session: this.name, tasks: [opts.taskId], mode: "compress", reused: false });
+    return { summary: finalSummary, tokensBefore };
+  }
+
+  /** @internal 离群消耗重置：归档污染会话文件，重建干净会话文件（或回退到任务前快照） */
+  async resetForOutlier(archiveTag: string, restoreEntries: EntryLike[] = []): Promise<string | undefined> {
+    await this.dispose();
+    this.firedWatermarks.clear();
+    this.recoveryCount = 0;
+    let archived: string | undefined;
+    if (existsSync(this.file)) {
+      const archiveDir = join(this.host.workdir, "sessions-archive");
+      mkdirSync(archiveDir, { recursive: true });
+      archived = join(archiveDir, `${this.name}.${archiveTag}.jsonl`);
+      renameSync(this.file, archived);
+    }
+    const parentFile = this.parent ? this.host.findSession(this.parent)?.file : undefined;
+    writeSessionFile(this.file, this.host.cwd, restoreEntries, parentFile, true);
+    this.sm = SessionManager.open(this.file, join(this.host.workdir, "sessions"), this.host.cwd);
+    return archived;
+  }
+
+  /** @internal 发一次提示词，等这一轮彻底结束；内置 L3 截断/仅思考空转续推与同侪离群流式探针，模型错误不抛 */
+  async promptOnce(
+    text: string,
+    opts: { signal?: AbortSignal; timeoutMs?: number; checkOutlier?: (state: OutlierCheckState) => OutlierTrigger | undefined },
+  ): Promise<PromptOutcome> {
     const agent = this.agent;
     if (!agent) throw new Error("内部错误：会话还没有绑定模型");
     const policy = this.host.recovery;
@@ -451,24 +598,99 @@ export class Session {
     let anyToolActivity = false;
     const deadline = opts.timeoutMs && opts.timeoutMs > 0 ? Date.now() + opts.timeoutMs : undefined;
 
+    let completedOutputTokens = 0;
+    let inFlightChars = 0;
+    let lastCheckedChars = 0;
+    let completedTurns = 0;
+    let lastWriteTurn = -99;
+    let activeToolCalls = 0;
+    let writtenBeforeTurn = this.current?.written.length ?? 0;
+    let outlierTriggered: OutlierTrigger | undefined;
+    const currentOutputTokens = () => completedOutputTokens + Math.ceil(inFlightChars / 3.5);
+
     for (;;) {
       const before = agent.messages.length;
       let timedOut = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let observedAssistant: TurnMessageLike | undefined;
-      const unsubTurn = agent.subscribe((ev) => {
-        if (ev.type === "message_end" && (ev.message as TurnMessageLike | undefined)?.role === "assistant") {
-          observedAssistant = ev.message as TurnMessageLike;
+
+      const unsubProbe = agent.subscribe((rawEv) => {
+        const ev = rawEv as unknown as Record<string, any>;
+        if (ev.type === "turn_start") {
+          writtenBeforeTurn = this.current?.written.length ?? 0;
+        } else if (ev.type === "message_start") {
+          inFlightChars = 0;
+          lastCheckedChars = 0;
+        } else if (ev.type === "tool_execution_start") {
+          activeToolCalls++;
+        } else if (ev.type === "tool_execution_end") {
+          activeToolCalls = Math.max(0, activeToolCalls - 1);
+          if ((this.current?.written.length ?? 0) > writtenBeforeTurn) {
+            lastWriteTurn = completedTurns + 1;
+          }
+        } else if (ev.type === "message_update") {
+          const ame = ev.assistantMessageEvent;
+          if (
+            ame &&
+            (ame.type === "thinking_delta" || ame.type === "text_delta" || ame.type === "toolcall_delta") &&
+            typeof ame.delta === "string"
+          ) {
+            inFlightChars += ame.delta.length;
+            if (opts.checkOutlier && !outlierTriggered && inFlightChars - lastCheckedChars >= 1024) {
+              lastCheckedChars = inFlightChars;
+              const liveOutputTokens = completedOutputTokens + Math.ceil(inFlightChars / 3.5);
+              const recentWrite = (this.current?.written.length ?? 0) > writtenBeforeTurn || completedTurns - lastWriteTurn <= 2;
+              const hit = opts.checkOutlier({
+                liveOutputTokens,
+                completedTurns,
+                recentWrite,
+                inToolExecution: activeToolCalls > 0,
+              });
+              if (hit) {
+                outlierTriggered = hit;
+                void agent.abort();
+              }
+            }
+          }
+        } else if (ev.type === "message_end") {
+          const msg = ev.message;
+          if (msg && msg.role === "assistant") {
+            observedAssistant = msg as TurnMessageLike;
+            const out = Number(msg.usage?.output ?? 0) || Math.ceil(inFlightChars / 3.5);
+            inFlightChars = 0;
+            lastCheckedChars = 0;
+            if (msg.stopReason !== "error") {
+              completedOutputTokens += out;
+              completedTurns++;
+              if ((this.current?.written.length ?? 0) > writtenBeforeTurn) {
+                lastWriteTurn = completedTurns;
+              }
+              if (opts.checkOutlier && !outlierTriggered && msg.stopReason === "toolUse" && activeToolCalls === 0) {
+                const recentWrite = completedTurns - lastWriteTurn <= 2;
+                const hit = opts.checkOutlier({
+                  liveOutputTokens: completedOutputTokens,
+                  completedTurns,
+                  recentWrite,
+                  inToolExecution: false,
+                });
+                if (hit) {
+                  outlierTriggered = hit;
+                  void agent.abort();
+                }
+              }
+            }
+          }
         }
       });
+
       const onAbort = () => void agent.abort();
       opts.signal?.addEventListener("abort", onAbort, { once: true });
       const remainingMs = deadline !== undefined ? deadline - Date.now() : undefined;
       if (remainingMs !== undefined) {
         if (remainingMs <= 0) {
-          unsubTurn();
+          unsubProbe();
           opts.signal?.removeEventListener("abort", onAbort);
-          return { ok: false, output: "", error: `单次尝试超时（${opts.timeoutMs}ms）`, retryable: true };
+          return { ok: false, output: "", outputTokens: currentOutputTokens(), error: `单次尝试超时（${opts.timeoutMs}ms）`, retryable: true };
         }
         timer = setTimeout(() => {
           timedOut = true;
@@ -479,26 +701,30 @@ export class Session {
         await agent.prompt(currentPrompt);
         await agent.waitForIdle();
       } catch (e) {
-        if (opts.signal?.aborted) return { ok: false, output: "", aborted: true, error: "已中止", retryable: false };
+        const outTok = currentOutputTokens();
+        if (opts.signal?.aborted) return { ok: false, output: "", outputTokens: outTok, aborted: true, error: "已中止", retryable: false };
+        if (outlierTriggered) return { ok: false, output: "", outputTokens: outTok, outlier: outlierTriggered, error: "同侪消耗离群" };
         const msg = e instanceof Error ? e.message : String(e);
-        return { ok: false, output: "", error: msg, retryable: !isDeterministicModelError(msg) };
+        return { ok: false, output: "", outputTokens: outTok, error: msg, retryable: !isDeterministicModelError(msg) };
       } finally {
-        unsubTurn();
+        unsubProbe();
         if (timer) clearTimeout(timer);
         opts.signal?.removeEventListener("abort", onAbort);
       }
-      if (opts.signal?.aborted) return { ok: false, output: "", aborted: true, error: "已中止", retryable: false };
-      if (timedOut) return { ok: false, output: "", error: `单次尝试超时（${opts.timeoutMs}ms）`, retryable: true };
+      const outTok = currentOutputTokens();
+      if (opts.signal?.aborted) return { ok: false, output: "", outputTokens: outTok, aborted: true, error: "已中止", retryable: false };
+      if (outlierTriggered) return { ok: false, output: "", outputTokens: outTok, outlier: outlierTriggered, error: "同侪消耗离群" };
+      if (timedOut) return { ok: false, output: "", outputTokens: outTok, error: `单次尝试超时（${opts.timeoutMs}ms）`, retryable: true };
 
       const fresh = agent.messages.slice(before) as TurnMessageLike[];
       const turn = inspectTurnMessages(fresh.length > 0 || !observedAssistant ? fresh : [observedAssistant]);
       if (turn.hadToolActivity) anyToolActivity = true;
       const last = turn.last ?? observedAssistant;
-      if (!last) return { ok: false, output: "", error: "模型没有回复", retryable: true };
-      if (last.stopReason === "aborted") return { ok: false, output: "", aborted: true, error: "已中止", retryable: false };
+      if (!last) return { ok: false, output: "", outputTokens: outTok, error: "模型没有回复", retryable: true };
+      if (last.stopReason === "aborted") return { ok: false, output: "", outputTokens: outTok, aborted: true, error: "已中止", retryable: false };
       if (last.stopReason === "error") {
         const msg = last.errorMessage || "模型返回错误";
-        return { ok: false, output: "", error: msg, retryable: !isDeterministicModelError(msg) };
+        return { ok: false, output: "", outputTokens: outTok, error: msg, retryable: !isDeterministicModelError(msg) };
       }
       if (last.stopReason === "length") {
         if (lengthAttempts < policy.maxLengthContinuations && this.recoveryCount < policy.maxPerSession) {
@@ -511,6 +737,7 @@ export class Session {
         return {
           ok: false,
           output: "",
+          outputTokens: outTok,
           error: "output_truncated: 模型多次达到单次输出上限（stopReason=length）未能完成输出，请检查模型最大输出 Token 配置",
           retryable: false,
         };
@@ -527,13 +754,22 @@ export class Session {
           return {
             ok: false,
             output: "",
+            outputTokens: outTok,
             error: "empty_turn: 模型仅输出思考过程，未产出正文或工具调用",
             retryable: false,
           };
         }
       }
-      return { ok: true, output: agent.getLastAssistantText() ?? "" };
+      return { ok: true, output: agent.getLastAssistantText() ?? "", outputTokens: outTok };
     }
+  }
+
+  /** 切换会话当前挂载的角色配置（若角色变更且空闲，先释放旧 pi 实例以便下次按新工具集重建） */
+  async useRole(role: AgentRole): Promise<void> {
+    if (this.role === role) return;
+    if (role.pi && typeof role.pi !== "function") assertNoManaged(role, role.pi);
+    if (!this.current) await this.dispose();
+    this.role = role;
   }
 
   /**
@@ -611,6 +847,74 @@ export class Session {
     return { runId: this.host.runId, by, sessionId: this.name, taskId: c?.taskId, attempt: c?.attempt, pool: c?.pool, item: c?.item };
   }
 
+  /** SDK 内置上下文治理扩展：① 工具轮结束按水位线经 pi steer 注入 user 提示；② 常规自动压缩后重置水位并补充 SQLite 已落盘产物账本 */
+  private makeGovernanceExtension(): ExtensionFactory {
+    return (pi) => {
+      pi.on("session_compact", async (event) => {
+        this.firedWatermarks.clear();
+        if (!event.fromExtension) {
+          const ledger = this.formatPersistedArtifactsLedger();
+          if (ledger) {
+            pi.sendMessage(
+              { customType: "sdk.persisted_ledger", content: ledger, display: false },
+              { triggerTurn: false, deliverAs: "nextTurn" },
+            );
+          }
+        }
+      });
+
+      pi.on("turn_end", async (event, ctx) => {
+        const rules: ContextWatermarkRule[] | undefined = this.role.contextWatermarks;
+        if (!rules || rules.length === 0) return;
+        if (event.outcome !== "completed") return;
+        // 仅在本轮执行了工具调用（即将进入下一轮模型请求）时注入 steer；若模型已自然收尾结束则不唤醒
+        if (!Array.isArray(event.toolResults) || event.toolResults.length === 0) return;
+
+        const usage = ctx.getContextUsage();
+        if (!usage || usage.tokens === null || usage.percent === null || usage.contextWindow <= 0) return;
+
+        const sorted = [...rules]
+          .filter((r) => Number.isFinite(r.percent) && r.percent > 0 && r.percent < 100)
+          .sort((a, b) => a.percent - b.percent);
+        const crossed = sorted.filter((r) => usage.percent! >= r.percent && !this.firedWatermarks.has(r.percent));
+        if (crossed.length === 0) return;
+
+        for (const r of crossed) this.firedWatermarks.add(r.percent);
+        const top = crossed.at(-1)!;
+        const pct = Math.round(usage.percent * 10) / 10;
+        const used = Math.round(usage.tokens);
+        const text =
+          typeof top.message === "function"
+            ? top.message({
+                percent: pct,
+                usedTokens: used,
+                contextWindow: usage.contextWindow,
+                thresholdPercent: top.percent,
+                sessionName: this.name,
+                roleName: this.role.name,
+              })
+            : top.message;
+        if (!text.trim()) return;
+
+        if (this.agent) {
+          await this.agent.steer(text, undefined, { source: "extension" });
+        } else {
+          pi.sendUserMessage(text, { deliverAs: "steer", expandPromptTemplates: false });
+        }
+        this.host.emit({
+          type: "session:context-watermark",
+          session: this.name,
+          pool: this.current?.pool,
+          taskId: this.current?.taskId,
+          thresholdPercent: top.percent,
+          percent: pct,
+          usedTokens: used,
+          contextWindow: usage.contextWindow,
+        });
+      });
+    };
+  }
+
   /** 工具钩子：write / edit 落进登记目录的文件 → 自动登记（文件引用 + 哈希 + 来源） */
   private onEvent(ev: Record<string, unknown>): void {
     const type = ev.type;
@@ -683,7 +987,7 @@ export class Session {
         "stats 看各类型/状态统计与指标（kind?, groupBy?）；" +
         "get 按 id 或 ids[] 读完整详情与附件；" +
         "create 新建（kind, fields, state?, id?, onDuplicate?）；" +
-        "patch 改状态或合并字段（id, state?, fields?, expectedVersion?）；" +
+        "patch 改状态、合并顶层 fields 或用 ops[] 做嵌套/数组局部更新（id, state?, fields?, ops?, expectedVersion?）；" +
         "attach 绑定文件附件（id, filePath, attachmentKind?, description?）。",
       parameters: Type.Object({
         op: Type.Optional(Type.Union([
@@ -706,6 +1010,12 @@ export class Session {
         page: Type.Optional(Type.Integer({ minimum: 1 })),
         pageSize: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
         fields: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "结构化字段（create 全量；patch 顶层合并，null 删除键）" })),
+        ops: Type.Optional(Type.Array(Type.Object({
+          op: Type.Union([Type.Literal("set"), Type.Literal("append"), Type.Literal("upsert"), Type.Literal("remove")]),
+          path: Type.String({ description: "点分字段路径，例如 checked 或 architecture.storage" }),
+          value: Type.Optional(Type.Unknown({ description: "set / append / upsert 的值" })),
+          match: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "upsert / remove 匹配数组元素的键值条件，例如 { id: 'c1' }" })),
+        }), { maxItems: 50, description: "patch 结构化局部操作（避免覆盖整个数组或嵌套对象）" })),
         onDuplicate: Type.Optional(Type.Union([Type.Literal("reject"), Type.Literal("return_existing"), Type.Literal("upsert")])),
         expectedVersion: Type.Optional(Type.Integer({ minimum: 1, description: "patch 乐观锁版本号" })),
         filePath: Type.Optional(Type.String({ description: "attach 源文件路径（相对工作目录或绝对路径）" })),
@@ -743,7 +1053,11 @@ export class Session {
             checkWrite(cur.kind);
             const a = store.update(
               p.id,
-              { state: p.state, fields: p.fields as Record<string, unknown> | undefined },
+              {
+                state: p.state,
+                fields: p.fields as Record<string, unknown> | undefined,
+                ops: p.ops as import("./artifacts.ts").FieldPatchOp[] | undefined,
+              },
               this.source("tool"),
               { expectedVersion: p.expectedVersion },
             );
@@ -782,9 +1096,20 @@ export class Session {
             const cur = store.get(p.id);
             if (!cur) throw new ArtifactError(`找不到产物 ${p.id}，无法绑定附件`);
             checkWrite(cur.kind);
+            let content: Buffer | Uint8Array | undefined;
+            if (cfg.readAttachment) {
+              const rawPath = p.filePath.trim();
+              if (!rawPath) throw new ArtifactError("attach 需要提供 filePath");
+              const resolved = resolve(this.host.cwd, rawPath);
+              try {
+                content = await cfg.readAttachment(resolved);
+              } catch (err) {
+                throw new ArtifactError(`读取附件源文件失败（${rawPath}）：${err instanceof Error ? err.message : String(err)}`);
+              }
+            }
             out = store.attach(
               p.id,
-              { filePath: p.filePath, kind: p.attachmentKind as AttachmentKind | undefined, description: p.description },
+              { filePath: p.filePath, content, kind: p.attachmentKind as AttachmentKind | undefined, description: p.description },
               this.source("tool"),
               this.host.cwd,
             );

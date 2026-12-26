@@ -90,17 +90,29 @@ function keep(part: Part, range: SummaryRange): boolean {
   return part === "process";
 }
 
-export function serializeSegment(segment: EntryLike[], range: SummaryRange): string {
+export interface SerializeOptions {
+  /** 是否保留模型思考块；默认 true（离群定制压缩时设为 false 以彻底剥离推演惯性） */
+  includeThinking?: boolean;
+  /** 单条工具返回文本裁剪上限；默认 2000 */
+  maxToolResultChars?: number;
+  /** 单条普通消息文本裁剪上限；默认 4000 */
+  maxTextChars?: number;
+}
+
+export function serializeSegment(segment: EntryLike[], range: SummaryRange, opts: SerializeOptions = {}): string {
   const lines: string[] = [];
   for (const { e, part } of classify(segment)) {
     if (!keep(part, range)) continue;
-    const text = renderEntry(e, part);
+    const text = renderEntry(e, part, opts);
     if (text) lines.push(text);
   }
   return lines.join("\n\n");
 }
 
-function renderEntry(e: EntryLike, part: Part): string {
+function renderEntry(e: EntryLike, part: Part, opts: SerializeOptions = {}): string {
+  const includeThinking = opts.includeThinking ?? true;
+  const maxToolChars = opts.maxToolResultChars ?? 2000;
+  const maxTextChars = opts.maxTextChars ?? 4000;
   if (e.type === "message") {
     const m = e.message as { role?: string; content?: unknown; toolName?: string };
     const role = m.role ?? "?";
@@ -108,8 +120,10 @@ function renderEntry(e: EntryLike, part: Part): string {
     const parts = Array.isArray(m.content) ? (m.content as Array<Record<string, unknown>>) : [{ type: "text", text: String(m.content ?? "") }];
     const body: string[] = [];
     for (const p of parts) {
-      if (p.type === "text") body.push(clip(String(p.text ?? ""), role === "toolResult" ? 2000 : 4000));
-      else if (p.type === "thinking") body.push(`[思考] ${clip(String(p.thinking ?? ""), 800)}`);
+      if (p.type === "text") body.push(clip(String(p.text ?? ""), role === "toolResult" ? maxToolChars : maxTextChars));
+      else if (p.type === "thinking") {
+        if (includeThinking) body.push(`[思考] ${clip(String(p.thinking ?? ""), 800)}`);
+      }
       else if (p.type === "toolCall") body.push(`[调用工具 ${String(p.name)}] ${clip(JSON.stringify(p.arguments ?? {}), 1500)}`);
       else if (p.type === "image") body.push("[图片]");
     }
@@ -118,7 +132,7 @@ function renderEntry(e: EntryLike, part: Part): string {
   if (e.type === "custom_message") {
     const c = e.content;
     const text = typeof c === "string" ? c : Array.isArray(c) ? c.map((x: { text?: string }) => x.text ?? "").join("\n") : "";
-    return `## 注入消息\n${clip(text, 4000)}`;
+    return `## 注入消息\n${clip(text, maxTextChars)}`;
   }
   if (e.type === "branch_summary" || e.type === "compaction") {
     return `## 前序摘要\n${clip(String(e.summary ?? ""), 6000)}`;
@@ -132,3 +146,13 @@ export const DEFAULT_SUMMARY_PROMPT = `你是会话历史摘要器。把下面�
 2. 丢弃中间推演、重复内容、试错与回退；
 3. 不确定或未完成的地方明确标出，不要补全或猜测。
 输出 markdown，按任务分节，语言与原会话一致。`;
+
+export const OUTLIER_COMPACTION_PROMPT = `你是会话上下文提纯器。请将以下任务执行记录提纯为简洁、客观的事实检查点摘要，剥离重复推演、试错过程与发散假设：
+1. **任务目标**：原任务要求的核心目标与目标对象 ID；
+2. **已落盘产物（以系统账本为准）**：原样保留输入中附带的系统已持久化产物清单，明确标注无需重复创建或提交；
+3. **已核实事实**：已阅读的关键文件/行号范围及已确认的代码逻辑事实（附精确 file:line）；
+4. **剩余待办**：完成本任务仅剩的具体收尾事项。
+输出简洁的 Markdown，不推测未读代码。`;
+
+export const OUTLIER_CONTINUATION_PROMPT =
+  "当前任务输出消耗已超出同类任务常规预算，系统已将前序上下文提纯为上方事实摘要（历史推演已剥离，已写入数据库的产物均已保留）。请基于摘要中的已核实事实与当前职责边界直接推进剩余收尾工作，无需重读已确认部分，避免在边界问题上反复盘旋，尽快完成产物落盘并结束任务。";

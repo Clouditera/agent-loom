@@ -17,13 +17,14 @@ import { ArtifactStore, type AttachInput, type CreateInput, type UpdateInput } f
 import { isDeterministicModelError, resolveRecoveryPolicy, type RecoveryPolicy } from "./recovery.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { acquireAll, Capacity, normalizeNeeds, PoolGate, type Permit } from "./sched.ts";
-import { DEFAULT_SUMMARY_PROMPT, type EntryLike } from "./serialize.ts";
-import { isValidSessionFile, Session, writeSessionFile, type SessionHost, type TrackFiles } from "./session.ts";
+import { DEFAULT_SUMMARY_PROMPT, OUTLIER_CONTINUATION_PROMPT, type EntryLike } from "./serialize.ts";
+import { isValidSessionFile, Session, writeSessionFile, type OutlierCheckState, type OutlierTrigger, type SessionHost, type TrackFiles } from "./session.ts";
 import {
   RunStopped,
   SummaryFailed,
   TaskAborted,
   TaskFailed,
+  TaskOutlierExhausted,
   type AgentConfigs,
   type AgentRole,
   type AgentSpec,
@@ -39,6 +40,7 @@ import {
   type CapacityOptions,
   type GraphEdge,
   type KindSpec,
+  type OutlierPolicy,
   type PoolGraph,
   type ModelRef,
   type PoolOptions,
@@ -78,6 +80,8 @@ export interface RunOptions {
   agents?: AgentConfigs;
   /** 消费循环没活时的轮询间隔（毫秒），默认 1000（有新产物写入会立刻唤醒） */
   pollMs?: number;
+  /** 会话有效上下文窗口上限（token）；若底层模型 contextWindow 更大则封顶在此值以提前触发自动压缩 */
+  maxContextTokens?: number;
 }
 
 export interface ConsumeOptions {
@@ -127,6 +131,9 @@ interface TaskRecord {
   startedAt: number;
   status?: "done" | "failed" | "aborted";
   endedAt?: number;
+  outputTokens?: number;
+  outlierCompactions?: number;
+  outlierResets?: number;
   error?: string;
 }
 
@@ -169,6 +176,7 @@ export class Run {
   private sessions = new Map<string, Session>();
   private sessionMeta: Record<string, SessionMeta>;
   private steps = new Map<string, { result: unknown; at: number }>();
+  private historicalPoolOutputs = new Map<string, number[]>();
   private listeners = new Set<(e: TimedEvent) => void>();
   private events: TimedEvent[] = [];
   private summaryCapacity?: string;
@@ -178,6 +186,7 @@ export class Run {
   private recovery: RecoveryPolicy;
   /** @internal */ readonly retryBackoffMs: number;
   private quietMs: number;
+  private maxContextTokens?: number;
   /** @internal */ readonly pollMs: number;
   /** @internal */ readonly notifier = new Notifier();
   /** @internal */ readonly claims = new Set<string>();
@@ -209,13 +218,21 @@ export class Run {
     this.retryBackoffMs = Math.max(0, Math.floor(opts.retryBackoffMs ?? DEFAULT_POOL_RETRY_BACKOFF_MS));
     this.quietMs = opts.quietMs ?? 1500;
     this.pollMs = opts.pollMs ?? 1000;
+    this.maxContextTokens = opts.maxContextTokens;
     ensureDir(join(this.workdir, "sessions"));
 
     // 续跑：读台账（已完成的串行步）与会话表
     const rows = readJSONL<LedgerRow>(this.ledgerPath);
     const prevRuns = rows.filter((r) => r.t === "run").length;
     this.id = `run-${prevRuns + 1}-${Date.now().toString(36)}`;
-    for (const r of rows) if (r.t === "step" && r.status === "done") this.steps.set(String(r.name), { result: r.result, at: Number(r.at) });
+    for (const r of rows) {
+      if (r.t === "step" && r.status === "done") this.steps.set(String(r.name), { result: r.result, at: Number(r.at) });
+      if (r.t === "task" && r.status === "done" && typeof r.pool === "string" && typeof r.outputTokens === "number" && r.outputTokens > 0) {
+        const list = this.historicalPoolOutputs.get(r.pool) ?? [];
+        list.push(r.outputTokens);
+        this.historicalPoolOutputs.set(r.pool, list);
+      }
+    }
     this.sessionMeta = readJSON<Record<string, SessionMeta>>(join(this.workdir, "sessions.json")) ?? {};
     appendJSONL(this.ledgerPath, { t: "run", runId: this.id, at: Date.now(), resumed: prevRuns > 0 });
 
@@ -261,6 +278,7 @@ export class Run {
       trackFiles: this.trackFiles,
       emit: (e) => self.emit(e),
       summarize: (text, spec) => self.summarize(text, spec),
+      summarizeDirect: (model, thinking, sys, userText, sig) => self.summarizeDirect(model, thinking, sys, userText, sig),
       findSession: (name) => self.findSession(name),
       reopenSession: (name, role, fallbackParent) => self.reopenSession(name, role, fallbackParent),
       createSessionFile: (name, entries, parentFile, overwrite) => self.createSessionFile(name, entries, parentFile, overwrite),
@@ -305,7 +323,7 @@ export class Run {
     if (opts.reads && !opts.reads.kind) throw new Error(`池 ${name} 的 reads 需要 kind`);
     const writes = opts.writes === undefined ? undefined : [opts.writes].flat();
     for (const w of writes ?? []) if (!w.kind) throw new Error(`池 ${name} 的 writes 需要 kind`);
-    const p = new Pool(this, name, needs, opts.concurrency, opts.priority ?? 50, opts.reads, writes);
+    const p = new Pool(this, name, needs, opts.concurrency, opts.priority ?? 50, opts.reads, writes, opts.outlier, this.historicalPoolOutputs.get(name));
     this.pools.set(name, p);
     this.dirty();
     return p;
@@ -314,7 +332,10 @@ export class Run {
   /** 开或复活一个会话（按名字）。同一 workdir 再启动时自动接上原会话文件（含崩溃遗留的未登记会话文件） */
   async session(name: string, role: AgentRole): Promise<Session> {
     const existing = this.reopenSession(name, role);
-    if (existing) return existing;
+    if (existing) {
+      await existing.useRole(role);
+      return existing;
+    }
     const file = this.createSessionFile(name, [], undefined, true);
     const s = Session.open(this.host, name, role, file, this.sessionMeta[name]?.parent);
     this.registerSession(s);
@@ -580,7 +601,7 @@ export class Run {
     if (!capName) throw new Error("没有可用于摘要的模型容量：请先 run.capacity(name, { model, concurrency })");
     const cap = this.capacityOf(capName);
     if (!cap.model) throw new Error(`容量 ${capName} 没有绑定模型，不能做摘要`);
-    const model = withPriorityHeader(cap.model, SUMMARY_PRIORITY);
+    const model = withPriorityHeader(cap.model, SUMMARY_PRIORITY, { stage: "summary" });
     const permit = await cap.acquire(`summary:${newId("s")}`, SUMMARY_PRIORITY, this.abortSignal);
     this.inflight++;
     try {
@@ -603,14 +624,36 @@ export class Run {
     }
   }
 
-  private async completeWithRetry(model: Model<any>, system: string, user: string, maxTokens: number, reasoning?: ThinkingLevel): Promise<string> {
+  /** @internal 直接复用当前任务已持有的模型容量许可生成定制压缩摘要（零额外容量申请，彻底避免单并发自死锁） */
+  async summarizeDirect(
+    model: Model<any>,
+    thinking: ThinkingLevel | undefined,
+    systemPrompt: string,
+    userText: string,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const summaryModel = withPriorityHeader(model, SUMMARY_PRIORITY, { stage: "outlier-compact" });
+    const maxTokens = summaryModel.maxTokens > 0 ? Math.min(summaryModel.maxTokens, 24_000) : 12_000;
+    const reasoning = summaryModel.reasoning && thinking && thinking !== "off" ? thinking : undefined;
+    return this.completeWithRetry(summaryModel, systemPrompt, userText, maxTokens, reasoning, signal);
+  }
+
+  private async completeWithRetry(
+    model: Model<any>,
+    system: string,
+    user: string,
+    maxTokens: number,
+    reasoning?: ThinkingLevel,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const effSignal = signal ? anySignal([signal, this.abortSignal]) : this.abortSignal;
     let last = "";
     const maxAttempts = SUMMARY_RETRY_BASE_MS.length + 1;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       const msg = await this.modelRuntime.completeSimple(
         model,
         { systemPrompt: system, messages: [{ role: "user", content: user, timestamp: Date.now() }] },
-        { maxTokens, reasoning: reasoning as never, signal: this.abortSignal },
+        { maxTokens, reasoning: reasoning as never, signal: effSignal },
       );
       if (msg.stopReason === "aborted") throw new Error("摘要被中止");
       if (msg.stopReason !== "error") {
@@ -627,7 +670,7 @@ export class Run {
       if (attempt < maxAttempts) {
         const base = parseRetryAfterMs(last) ?? SUMMARY_RETRY_BASE_MS[attempt - 1] ?? 12_000;
         const waitMs = isTransientSummaryError(last) ? Math.round(base * (0.85 + Math.random() * 0.3)) : 1_000;
-        await sleepAbortable(waitMs, this.abortSignal);
+        await sleepAbortable(waitMs, effSignal);
       }
     }
     throw new Error(`摘要模型调用失败：${last}`);
@@ -637,8 +680,15 @@ export class Run {
    * "provider/model[:thinking]" 拆成模型与档位。先拆出模型、拿到 pi 的模型对象，再看尾巴是不是它**自己**支持的档位：
    * 这样模型名里的冒号（`ollama/llama3:8b`）不会被误拆，新档位也不需要在这里添一份名单。
    */
+  private clampModel(model: Model<any>): Model<any> {
+    if (this.maxContextTokens && this.maxContextTokens > 0 && model.contextWindow > this.maxContextTokens) {
+      return { ...model, contextWindow: this.maxContextTokens };
+    }
+    return model;
+  }
+
   private resolveModel(ref: ModelRef): { model: Model<any>; thinking?: ThinkingLevel } {
-    if (typeof ref !== "string") return { model: ref };
+    if (typeof ref !== "string") return { model: this.clampModel(ref) };
     const slash = ref.indexOf("/");
     if (slash <= 0) throw new Error(`模型写法应为 "provider/model[:thinking]"，收到 ${ref}`);
     const provider = ref.slice(0, slash);
@@ -647,7 +697,7 @@ export class Run {
     const levels = colon > 0 ? this.thinkingLevelsOf(provider, rest.slice(0, colon)) : [];
     const tail = colon > 0 ? rest.slice(colon + 1) : "";
     const isLevel = colon > 0 && levels.includes(tail as ThinkingLevel);
-    const model = this.modelOf(provider, isLevel ? rest.slice(0, colon) : rest, ref);
+    const model = this.clampModel(this.modelOf(provider, isLevel ? rest.slice(0, colon) : rest, ref));
     return { model, thinking: isLevel ? (tail as ThinkingLevel) : undefined };
   }
 
@@ -751,6 +801,42 @@ export class Run {
 
 // ================================================================ 池
 
+interface ResolvedOutlierPolicy {
+  minSamples: number;
+  medianMultiplier: number;
+  madSigmaMultiplier: number;
+  recentWriteGrace: number;
+  maxCompactions: number;
+  compactionBudgetRatio: number;
+  compactionPrompt?: string;
+  continuationPrompt?: string;
+  maxResets: number;
+  hardCapRatio: number;
+}
+
+function resolveOutlierPolicy(spec?: boolean | OutlierPolicy): ResolvedOutlierPolicy | undefined {
+  if (!spec) return undefined;
+  const o = spec === true ? {} : spec;
+  return {
+    minSamples: Math.max(2, Math.floor(o.minSamples ?? 4)),
+    medianMultiplier: Math.max(1.5, o.medianMultiplier ?? 4),
+    madSigmaMultiplier: Math.max(1, o.madSigmaMultiplier ?? 5),
+    recentWriteGrace: Math.max(0, o.recentWriteGrace ?? 0.25),
+    maxCompactions: Math.max(0, Math.floor(o.maxCompactions ?? 1)),
+    compactionBudgetRatio: Math.max(0.25, o.compactionBudgetRatio ?? 0.75),
+    compactionPrompt: o.compactionPrompt,
+    continuationPrompt: o.continuationPrompt,
+    maxResets: Math.max(0, Math.floor(o.maxResets ?? 1)),
+    hardCapRatio: Math.max(0.5, o.hardCapRatio ?? 1.25),
+  };
+}
+
+function medianSorted(sorted: readonly number[]): number {
+  if (sorted.length === 0) return 0;
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
 export class Pool {
   readonly name: string;
   readonly priority: Priority;
@@ -761,6 +847,11 @@ export class Pool {
   private owner: Run;
   private needs: Array<{ capacity: string; count: number }>;
   private gate: PoolGate;
+  private outlier?: ResolvedOutlierPolicy;
+  private peerOutputs: number[] = [];
+  private outlierCompactionsTotal = 0;
+  private outlierResetsTotal = 0;
+  private outlierAbortsTotal = 0;
   private consumers: Array<{ reads: ArtifactSelector; report: ConsumeReport; active: number }> = [];
 
   /** @internal 用 run.pool() */
@@ -772,6 +863,8 @@ export class Pool {
     priority: Priority,
     reads?: ArtifactSelector,
     writes?: WriteSpec[],
+    outlier?: boolean | OutlierPolicy,
+    initialPeerOutputs?: readonly number[],
   ) {
     this.owner = run;
     this.name = name;
@@ -780,6 +873,29 @@ export class Pool {
     this.needs = needs;
     this.gate = new PoolGate(name, concurrency);
     this.priority = priority;
+    this.outlier = resolveOutlierPolicy(outlier);
+    if (initialPeerOutputs?.length) {
+      this.peerOutputs.push(...initialPeerOutputs.slice(-500));
+    }
+  }
+
+  private computeOutlierBaseline(): { budget: number; median: number; samples: number } | undefined {
+    const cfg = this.outlier;
+    if (!cfg || this.peerOutputs.length < cfg.minSamples) return undefined;
+    const sorted = [...this.peerOutputs].sort((a, b) => a - b);
+    const med = medianSorted(sorted);
+    if (med <= 0) return undefined;
+    const absDev = sorted.map((x) => Math.abs(x - med)).sort((a, b) => a - b);
+    const mad = medianSorted(absDev);
+    const sigmaMad = 1.4826 * mad;
+    const budget = Math.ceil(Math.max(cfg.medianMultiplier * med, med + cfg.madSigmaMultiplier * sigmaMad));
+    return { budget, median: Math.round(med), samples: sorted.length };
+  }
+
+  private recordPeerOutput(tokens: number): void {
+    if (!Number.isFinite(tokens) || tokens <= 0) return;
+    this.peerOutputs.push(tokens);
+    if (this.peerOutputs.length > 500) this.peerOutputs.splice(0, this.peerOutputs.length - 500);
   }
 
   setConcurrency(n: number): void {
@@ -808,30 +924,81 @@ export class Pool {
 
     let releaseSession: (() => void) | undefined;
     let admitted = false;
+    let started = false;
     let permits: Permit[] = [];
     let status: "done" | "failed" | "aborted" = "failed";
     let lastErr = "";
     run.inflight++;
-    run.taskStarted(rec);
     try {
       releaseSession = await session.lock.lock(signal);
       await this.gate.admit(tag, signal);
       admitted = true;
       permits = await acquireAll(caps, tag, priority, signal);
+      rec.startedAt = Date.now();
+      started = true;
+      run.taskStarted(rec);
+      const taskModel = withPriorityHeader(modelCap.model, priority, { stage: this.name, node: taskId });
+      const taskThinking = modelCap.thinking ?? session.role.thinking ?? "medium";
       // 思考强度：容量上的（外部配置落到那里）优先，角色的只作缺省，否则任务类型写在代码里的档位会盖掉用户配置
-      await session.ensureAgent(withPriorityHeader(modelCap.model, priority), modelCap.thinking ?? session.role.thinking ?? "medium");
+      await session.ensureAgent(taskModel, taskThinking);
+      const priorEntries = this.outlier ? session.snapshotPreTaskEntries() : [];
       session.current = { taskId, attempt: 0, pool: this.name, item: lane?.item, written: [] };
 
-      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      let outlierCompactions = 0;
+      let outlierResets = 0;
+      let cumulativeOutputTokens = 0;
+      let useContinuationPrompt = false;
+      for (let attempt = 1; attempt <= maxAttempts; ) {
         rec.attempt = attempt;
         session.current.attempt = attempt;
-        const text = attempt === 1 ? this.withHint(prompt, session, opts) : (opts.retry?.retryPrompt ?? defaultRetryPrompt)(lastErr, attempt, prompt);
+        let graceGranted = false;
+        const checkOutlier = this.outlier
+          ? (st: OutlierCheckState): OutlierTrigger | undefined => {
+              if (st.inToolExecution) return undefined;
+              const base = this.computeOutlierBaseline();
+              if (!base) return undefined;
+              const budgetScale = useContinuationPrompt
+                ? this.outlier!.compactionBudgetRatio
+                : outlierCompactions < this.outlier!.maxCompactions || outlierResets < this.outlier!.maxResets
+                  ? 1
+                  : this.outlier!.hardCapRatio;
+              const stageBudget = Math.ceil(base.budget * budgetScale);
+              let effectiveBudget = stageBudget;
+              if (graceGranted) {
+                effectiveBudget = Math.ceil(stageBudget * (1 + this.outlier!.recentWriteGrace));
+              } else if (st.liveOutputTokens > stageBudget && st.recentWrite && this.outlier!.recentWriteGrace > 0) {
+                graceGranted = true;
+                effectiveBudget = Math.ceil(stageBudget * (1 + this.outlier!.recentWriteGrace));
+              }
+              if (st.liveOutputTokens <= effectiveBudget) return undefined;
+              return {
+                liveOutputTokens: st.liveOutputTokens,
+                budgetTokens: effectiveBudget,
+                peerMedianTokens: base.median,
+                peerSamples: base.samples,
+              };
+            }
+          : undefined;
+
+        const text = useContinuationPrompt
+          ? (this.outlier?.continuationPrompt ?? OUTLIER_CONTINUATION_PROMPT)
+          : attempt === 1
+            ? this.withHint(prompt, session, opts)
+            : (opts.retry?.retryPrompt ?? defaultRetryPrompt)(lastErr, attempt, prompt);
         session.appendCycle({ phase: "start", taskId, attempt, session: session.name, label: opts.label, prompt: text.slice(0, 400) });
         run.emit({ type: "task:start", taskId, pool: this.name, session: session.name, attempt, label: opts.label });
-        const r = await session.promptOnce(text, { signal, timeoutMs: opts.timeoutMs });
+        const r = await session.promptOnce(text, { signal, timeoutMs: opts.timeoutMs, checkOutlier });
+        cumulativeOutputTokens += r.outputTokens;
         if (r.ok) {
           session.appendCycle({ phase: "end", taskId, attempt, session: session.name, status: "done" });
           status = "done";
+          rec.outputTokens = cumulativeOutputTokens;
+          if (outlierCompactions > 0) rec.outlierCompactions = outlierCompactions;
+          if (outlierResets > 0) rec.outlierResets = outlierResets;
+          // 仅未经历离群干预的正常完成样本计入同侪基线，防止压缩后短尾拉低同侪中位数
+          if (outlierCompactions === 0 && outlierResets === 0) {
+            this.recordPeerOutput(r.outputTokens);
+          }
           const written = [...new Set(session.current.written)];
           return {
             taskId,
@@ -846,6 +1013,81 @@ export class Pool {
           session.appendCycle({ phase: "end", taskId, attempt, session: session.name, status: "aborted", error: r.error });
           status = "aborted";
           throw new TaskAborted(taskId);
+        }
+        if (r.outlier && this.outlier) {
+          if (outlierCompactions < this.outlier.maxCompactions) {
+            const reason = `同侪消耗离群定制压缩（输出 ${r.outlier.liveOutputTokens} > 预算 ${r.outlier.budgetTokens}，同侪中位数 ${r.outlier.peerMedianTokens}，样本 ${r.outlier.peerSamples}）`;
+            session.appendCycle({ phase: "end", taskId, attempt, session: session.name, status: "aborted", error: reason });
+            outlierCompactions++;
+            this.outlierCompactionsTotal++;
+            rec.outlierCompactions = outlierCompactions;
+            await session.compactForOutlier({
+              taskId,
+              model: taskModel,
+              thinking: taskThinking,
+              prompt: this.outlier.compactionPrompt,
+              signal,
+            });
+            await session.ensureAgent(taskModel, taskThinking);
+            const baseNow = this.computeOutlierBaseline();
+            const nextBudgetTokens = Math.ceil((baseNow?.budget ?? r.outlier.budgetTokens) * this.outlier.compactionBudgetRatio);
+            run.emit({
+              type: "task:outlier-compact",
+              taskId,
+              pool: this.name,
+              session: session.name,
+              compactCount: outlierCompactions,
+              outputTokens: r.outlier.liveOutputTokens,
+              budgetTokens: r.outlier.budgetTokens,
+              nextBudgetTokens,
+              peerMedianTokens: r.outlier.peerMedianTokens,
+              peerSamples: r.outlier.peerSamples,
+            });
+            useContinuationPrompt = true;
+            attempt = 1;
+            continue;
+          }
+          if (outlierResets < this.outlier.maxResets) {
+            const reason = `同侪消耗离群重置（输出 ${r.outlier.liveOutputTokens} > 预算 ${r.outlier.budgetTokens}，同侪中位数 ${r.outlier.peerMedianTokens}，样本 ${r.outlier.peerSamples}）`;
+            session.appendCycle({ phase: "end", taskId, attempt, session: session.name, status: "aborted", error: reason });
+            outlierResets++;
+            this.outlierResetsTotal++;
+            rec.outlierResets = outlierResets;
+            useContinuationPrompt = false;
+            // 若该轮在定制压缩前未写入新产物，连同本任务期间的内存写入记录保持原状（SQLite 已去重落盘）
+            const archivedFile = await session.resetForOutlier(`${taskId}-outlier${outlierResets}`, priorEntries);
+            await session.ensureAgent(taskModel, taskThinking);
+            run.emit({
+              type: "task:outlier-reset",
+              taskId,
+              pool: this.name,
+              session: session.name,
+              resetCount: outlierResets,
+              outputTokens: r.outlier.liveOutputTokens,
+              budgetTokens: r.outlier.budgetTokens,
+              peerMedianTokens: r.outlier.peerMedianTokens,
+              peerSamples: r.outlier.peerSamples,
+              ...(archivedFile ? { archivedFile } : {}),
+            });
+            attempt = 1;
+            continue;
+          }
+          const abortReason = `同侪消耗离群硬熔断（输出 ${r.outlier.liveOutputTokens} > 封顶预算 ${r.outlier.budgetTokens}，同侪中位数 ${r.outlier.peerMedianTokens}，样本 ${r.outlier.peerSamples}）`;
+          session.appendCycle({ phase: "end", taskId, attempt, session: session.name, status: "failed", error: abortReason });
+          this.outlierAbortsTotal++;
+          rec.outputTokens = cumulativeOutputTokens;
+          run.emit({
+            type: "task:outlier-abort",
+            taskId,
+            pool: this.name,
+            session: session.name,
+            outputTokens: r.outlier.liveOutputTokens,
+            budgetTokens: r.outlier.budgetTokens,
+            peerMedianTokens: r.outlier.peerMedianTokens,
+            peerSamples: r.outlier.peerSamples,
+          });
+          lastErr = abortReason;
+          throw new TaskOutlierExhausted(taskId, attempt, r.outlier.liveOutputTokens, r.outlier.budgetTokens);
         }
         session.appendCycle({ phase: "end", taskId, attempt, session: session.name, status: "failed", error: r.error });
         lastErr = r.error ?? "未知错误";
@@ -864,6 +1106,7 @@ export class Pool {
             }
           }
         }
+        attempt++;
       }
       throw new TaskFailed(taskId, maxAttempts, lastErr);
     } catch (e) {
@@ -879,11 +1122,15 @@ export class Pool {
       if (admitted) this.gate.release(tag, status === "done");
       releaseSession?.();
       run.inflight--;
-      rec.status = status;
-      rec.endedAt = Date.now();
-      if (status !== "done") rec.error = lastErr;
-      run.emit({ type: "task:end", taskId, pool: this.name, status, attempts: rec.attempt, ms: rec.endedAt - rec.startedAt, error: rec.error });
-      run.taskEnded(rec);
+      if (started) {
+        rec.status = status;
+        rec.endedAt = Date.now();
+        if (status !== "done") rec.error = lastErr;
+        run.emit({ type: "task:end", taskId, pool: this.name, status, attempts: rec.attempt, ms: rec.endedAt - rec.startedAt, error: rec.error });
+        run.taskEnded(rec);
+      } else {
+        run.touch();
+      }
     }
   }
 
@@ -985,12 +1232,24 @@ export class Pool {
   }
 
   stats() {
+    const baseline = this.computeOutlierBaseline();
     return {
       ...this.gate.stats(),
       priority: this.priority,
       needs: this.needs,
       reads: this.reads ? { kind: this.reads.kind, state: this.reads.state } : undefined,
       writes: this.writes,
+      ...(this.outlier
+        ? {
+            outlier: {
+              samples: this.peerOutputs.length,
+              compactions: this.outlierCompactionsTotal,
+              resets: this.outlierResetsTotal,
+              aborts: this.outlierAbortsTotal,
+              ...(baseline ? { medianTokens: baseline.median, budgetTokens: baseline.budget } : {}),
+            },
+          }
+        : {}),
       consumers: this.consumers.map((c) => ({ reads: { kind: c.reads.kind, state: c.reads.state }, active: c.active, ...c.report })),
     };
   }
@@ -1020,10 +1279,22 @@ const SUMMARY_PRIORITY = 20;
 const DEFAULT_POOL_RETRY_BACKOFF_MS = 3_000;
 const SUMMARY_RETRY_BASE_MS = [2_000, 5_000, 12_000] as const;
 
-function withPriorityHeader(model: Model<any>, priority: Priority): Model<any> {
+function asciiHeaderValue(value: string): string {
+  return /^[\x20-\x7e]+$/.test(value) ? value : encodeURIComponent(value);
+}
+
+function withPriorityHeader(model: Model<any>, priority: Priority, meta?: { stage?: string; node?: string }): Model<any> {
   if (model.api !== "pi-messages") return model;
   const tier = priority <= 25 ? "p1" : "p2";
-  return { ...model, headers: { ...(model.headers ?? {}), "x-loom-priority": tier } };
+  return {
+    ...model,
+    headers: {
+      ...(model.headers ?? {}),
+      "x-loom-priority": tier,
+      ...(meta?.stage ? { "x-loom-stage": asciiHeaderValue(meta.stage) } : {}),
+      ...(meta?.node ? { "x-loom-node": asciiHeaderValue(meta.node) } : {}),
+    },
+  };
 }
 
 function isTransientSummaryError(message: string): boolean {
