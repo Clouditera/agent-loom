@@ -31,6 +31,14 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { ArtifactStore } from "./artifacts.ts";
+import {
+  EMPTY_TURN_NUDGE_PROMPT,
+  inspectTurnMessages,
+  isDeterministicModelError,
+  LENGTH_CONTINUATION_PROMPT,
+  type RecoveryPolicy,
+  type TurnMessageLike,
+} from "./recovery.ts";
 import { CYCLE_TYPE, DIGEST_TYPE, cycleData, DEFAULT_SUMMARY_PROMPT, OUTLIER_COMPACTION_PROMPT, serializeSegment, type CycleData, type EntryLike } from "./serialize.ts";
 import type { AgentRole, ArtifactSource, AssetPath, AttachmentKind, ContextAsset, ContextWatermarkRule, Digest, DuplicatePolicy, ForkOptions, InheritPlan, PiAgentOptions, PiResourceOptions, RunEvent, RunningTaskPolicy, SummarySpec, TakeMode, TaskView, ThinkingLevel } from "./types.ts";
 import { ArtifactConflictError, ArtifactError } from "./types.ts";
@@ -53,6 +61,7 @@ export interface SessionHost {
   modelRuntime: import("@earendil-works/pi-coding-agent").ModelRuntime;
   artifacts: ArtifactStore;
   piSettings: Record<string, unknown>;
+  recovery: RecoveryPolicy;
   trackFiles: TrackFiles[];
   emit(e: RunEvent): void;
   summarize(text: string, spec: SummarySpec): Promise<string>;
@@ -84,6 +93,8 @@ export interface PromptOutcome {
   error?: string;
   aborted?: boolean;
   outlier?: OutlierTrigger;
+  /** false = 确定性失败或语义恢复已耗尽，外层 Pool 不应盲目重跑 */
+  retryable?: boolean;
 }
 
 export class Session {
@@ -103,6 +114,7 @@ export class Session {
   private unsubscribe?: () => void;
   private pendingArgs = new Map<string, Record<string, unknown>>();
   private firedWatermarks = new Set<number>();
+  private recoveryCount = 0;
 
   private constructor(host: SessionHost, name: string, role: AgentRole, file: string, parent?: string) {
     this.host = host;
@@ -558,6 +570,7 @@ export class Session {
   async resetForOutlier(archiveTag: string, restoreEntries: EntryLike[] = []): Promise<string | undefined> {
     await this.dispose();
     this.firedWatermarks.clear();
+    this.recoveryCount = 0;
     let archived: string | undefined;
     if (existsSync(this.file)) {
       const archiveDir = join(this.host.workdir, "sessions-archive");
@@ -571,16 +584,20 @@ export class Session {
     return archived;
   }
 
-  /** @internal 发一次提示词，等这一轮彻底结束；模型错误不抛，返回失败原因 */
+  /** @internal 发一次提示词，等这一轮彻底结束；内置 L3 截断/仅思考空转续推与同侪离群流式探针，模型错误不抛 */
   async promptOnce(
     text: string,
     opts: { signal?: AbortSignal; timeoutMs?: number; checkOutlier?: (state: OutlierCheckState) => OutlierTrigger | undefined },
   ): Promise<PromptOutcome> {
     const agent = this.agent;
     if (!agent) throw new Error("内部错误：会话还没有绑定模型");
-    const before = agent.messages.length;
-    let timedOut = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const policy = this.host.recovery;
+    let currentPrompt = text;
+    let lengthAttempts = 0;
+    let emptyAttempts = 0;
+    let anyToolActivity = false;
+    const deadline = opts.timeoutMs && opts.timeoutMs > 0 ? Date.now() + opts.timeoutMs : undefined;
+
     let completedOutputTokens = 0;
     let inFlightChars = 0;
     let lastCheckedChars = 0;
@@ -589,64 +606,45 @@ export class Session {
     let activeToolCalls = 0;
     let writtenBeforeTurn = this.current?.written.length ?? 0;
     let outlierTriggered: OutlierTrigger | undefined;
+    const currentOutputTokens = () => completedOutputTokens + Math.ceil(inFlightChars / 3.5);
 
-    const unsubProbe = agent.subscribe((rawEv) => {
-      const ev = rawEv as unknown as Record<string, any>;
-      if (ev.type === "turn_start") {
-        writtenBeforeTurn = this.current?.written.length ?? 0;
-      } else if (ev.type === "message_start") {
-        inFlightChars = 0;
-        lastCheckedChars = 0;
-      } else if (ev.type === "tool_execution_start") {
-        activeToolCalls++;
-      } else if (ev.type === "tool_execution_end") {
-        activeToolCalls = Math.max(0, activeToolCalls - 1);
-        if ((this.current?.written.length ?? 0) > writtenBeforeTurn) {
-          lastWriteTurn = completedTurns + 1;
-        }
-      } else if (ev.type === "message_update") {
-        const ame = ev.assistantMessageEvent;
-        if (
-          ame &&
-          (ame.type === "thinking_delta" || ame.type === "text_delta" || ame.type === "toolcall_delta") &&
-          typeof ame.delta === "string"
-        ) {
-          inFlightChars += ame.delta.length;
-          if (opts.checkOutlier && !outlierTriggered && inFlightChars - lastCheckedChars >= 1024) {
-            lastCheckedChars = inFlightChars;
-            const liveOutputTokens = completedOutputTokens + Math.ceil(inFlightChars / 3.5);
-            const recentWrite = (this.current?.written.length ?? 0) > writtenBeforeTurn || completedTurns - lastWriteTurn <= 2;
-            const hit = opts.checkOutlier({
-              liveOutputTokens,
-              completedTurns,
-              recentWrite,
-              inToolExecution: activeToolCalls > 0,
-            });
-            if (hit) {
-              outlierTriggered = hit;
-              void agent.abort();
-            }
-          }
-        }
-      } else if (ev.type === "message_end") {
-        const msg = ev.message;
-        if (msg && msg.role === "assistant") {
-          const out = Number(msg.usage?.output ?? 0) || Math.ceil(inFlightChars / 3.5);
+    for (;;) {
+      const before = agent.messages.length;
+      let timedOut = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let observedAssistant: TurnMessageLike | undefined;
+
+      const unsubProbe = agent.subscribe((rawEv) => {
+        const ev = rawEv as unknown as Record<string, any>;
+        if (ev.type === "turn_start") {
+          writtenBeforeTurn = this.current?.written.length ?? 0;
+        } else if (ev.type === "message_start") {
           inFlightChars = 0;
           lastCheckedChars = 0;
-          if (msg.stopReason !== "error") {
-            completedOutputTokens += out;
-            completedTurns++;
-            if ((this.current?.written.length ?? 0) > writtenBeforeTurn) {
-              lastWriteTurn = completedTurns;
-            }
-            if (opts.checkOutlier && !outlierTriggered && msg.stopReason === "toolUse" && activeToolCalls === 0) {
-              const recentWrite = completedTurns - lastWriteTurn <= 2;
+        } else if (ev.type === "tool_execution_start") {
+          activeToolCalls++;
+        } else if (ev.type === "tool_execution_end") {
+          activeToolCalls = Math.max(0, activeToolCalls - 1);
+          if ((this.current?.written.length ?? 0) > writtenBeforeTurn) {
+            lastWriteTurn = completedTurns + 1;
+          }
+        } else if (ev.type === "message_update") {
+          const ame = ev.assistantMessageEvent;
+          if (
+            ame &&
+            (ame.type === "thinking_delta" || ame.type === "text_delta" || ame.type === "toolcall_delta") &&
+            typeof ame.delta === "string"
+          ) {
+            inFlightChars += ame.delta.length;
+            if (opts.checkOutlier && !outlierTriggered && inFlightChars - lastCheckedChars >= 1024) {
+              lastCheckedChars = inFlightChars;
+              const liveOutputTokens = completedOutputTokens + Math.ceil(inFlightChars / 3.5);
+              const recentWrite = (this.current?.written.length ?? 0) > writtenBeforeTurn || completedTurns - lastWriteTurn <= 2;
               const hit = opts.checkOutlier({
-                liveOutputTokens: completedOutputTokens,
+                liveOutputTokens,
                 completedTurns,
                 recentWrite,
-                inToolExecution: false,
+                inToolExecution: activeToolCalls > 0,
               });
               if (hit) {
                 outlierTriggered = hit;
@@ -654,42 +652,116 @@ export class Session {
               }
             }
           }
+        } else if (ev.type === "message_end") {
+          const msg = ev.message;
+          if (msg && msg.role === "assistant") {
+            observedAssistant = msg as TurnMessageLike;
+            const out = Number(msg.usage?.output ?? 0) || Math.ceil(inFlightChars / 3.5);
+            inFlightChars = 0;
+            lastCheckedChars = 0;
+            if (msg.stopReason !== "error") {
+              completedOutputTokens += out;
+              completedTurns++;
+              if ((this.current?.written.length ?? 0) > writtenBeforeTurn) {
+                lastWriteTurn = completedTurns;
+              }
+              if (opts.checkOutlier && !outlierTriggered && msg.stopReason === "toolUse" && activeToolCalls === 0) {
+                const recentWrite = completedTurns - lastWriteTurn <= 2;
+                const hit = opts.checkOutlier({
+                  liveOutputTokens: completedOutputTokens,
+                  completedTurns,
+                  recentWrite,
+                  inToolExecution: false,
+                });
+                if (hit) {
+                  outlierTriggered = hit;
+                  void agent.abort();
+                }
+              }
+            }
+          }
+        }
+      });
+
+      const onAbort = () => void agent.abort();
+      opts.signal?.addEventListener("abort", onAbort, { once: true });
+      const remainingMs = deadline !== undefined ? deadline - Date.now() : undefined;
+      if (remainingMs !== undefined) {
+        if (remainingMs <= 0) {
+          unsubProbe();
+          opts.signal?.removeEventListener("abort", onAbort);
+          return { ok: false, output: "", outputTokens: currentOutputTokens(), error: `单次尝试超时（${opts.timeoutMs}ms）`, retryable: true };
+        }
+        timer = setTimeout(() => {
+          timedOut = true;
+          void agent.abort();
+        }, remainingMs);
+      }
+      try {
+        await agent.prompt(currentPrompt);
+        await agent.waitForIdle();
+      } catch (e) {
+        const outTok = currentOutputTokens();
+        if (opts.signal?.aborted) return { ok: false, output: "", outputTokens: outTok, aborted: true, error: "已中止", retryable: false };
+        if (outlierTriggered) return { ok: false, output: "", outputTokens: outTok, outlier: outlierTriggered, error: "同侪消耗离群" };
+        const msg = e instanceof Error ? e.message : String(e);
+        return { ok: false, output: "", outputTokens: outTok, error: msg, retryable: !isDeterministicModelError(msg) };
+      } finally {
+        unsubProbe();
+        if (timer) clearTimeout(timer);
+        opts.signal?.removeEventListener("abort", onAbort);
+      }
+      const outTok = currentOutputTokens();
+      if (opts.signal?.aborted) return { ok: false, output: "", outputTokens: outTok, aborted: true, error: "已中止", retryable: false };
+      if (outlierTriggered) return { ok: false, output: "", outputTokens: outTok, outlier: outlierTriggered, error: "同侪消耗离群" };
+      if (timedOut) return { ok: false, output: "", outputTokens: outTok, error: `单次尝试超时（${opts.timeoutMs}ms）`, retryable: true };
+
+      const fresh = agent.messages.slice(before) as TurnMessageLike[];
+      const turn = inspectTurnMessages(fresh.length > 0 || !observedAssistant ? fresh : [observedAssistant]);
+      if (turn.hadToolActivity) anyToolActivity = true;
+      const last = turn.last ?? observedAssistant;
+      if (!last) return { ok: false, output: "", outputTokens: outTok, error: "模型没有回复", retryable: true };
+      if (last.stopReason === "aborted") return { ok: false, output: "", outputTokens: outTok, aborted: true, error: "已中止", retryable: false };
+      if (last.stopReason === "error") {
+        const msg = last.errorMessage || "模型返回错误";
+        return { ok: false, output: "", outputTokens: outTok, error: msg, retryable: !isDeterministicModelError(msg) };
+      }
+      if (last.stopReason === "length") {
+        if (lengthAttempts < policy.maxLengthContinuations && this.recoveryCount < policy.maxPerSession) {
+          lengthAttempts++;
+          this.recoveryCount++;
+          this.host.emit({ type: "session:recovery", session: this.name, kind: "length", attempt: lengthAttempts, limit: policy.maxLengthContinuations });
+          currentPrompt = LENGTH_CONTINUATION_PROMPT;
+          continue;
+        }
+        return {
+          ok: false,
+          output: "",
+          outputTokens: outTok,
+          error: "output_truncated: 模型多次达到单次输出上限（stopReason=length）未能完成输出，请检查模型最大输出 Token 配置",
+          retryable: false,
+        };
+      }
+      if (turn.hasThinking && !turn.hasVisibleText && !turn.hasToolCall) {
+        if (emptyAttempts < policy.maxEmptyTurnNudges && this.recoveryCount < policy.maxPerSession) {
+          emptyAttempts++;
+          this.recoveryCount++;
+          this.host.emit({ type: "session:recovery", session: this.name, kind: "empty_turn", attempt: emptyAttempts, limit: policy.maxEmptyTurnNudges });
+          currentPrompt = EMPTY_TURN_NUDGE_PROMPT;
+          continue;
+        }
+        if (!anyToolActivity) {
+          return {
+            ok: false,
+            output: "",
+            outputTokens: outTok,
+            error: "empty_turn: 模型仅输出思考过程，未产出正文或工具调用",
+            retryable: false,
+          };
         }
       }
-    });
-
-    const onAbort = () => void agent.abort();
-    opts.signal?.addEventListener("abort", onAbort, { once: true });
-    if (opts.timeoutMs && opts.timeoutMs > 0) {
-      timer = setTimeout(() => {
-        timedOut = true;
-        void agent.abort();
-      }, opts.timeoutMs);
+      return { ok: true, output: agent.getLastAssistantText() ?? "", outputTokens: outTok };
     }
-    const currentOutputTokens = () => completedOutputTokens + Math.ceil(inFlightChars / 3.5);
-    try {
-      await agent.prompt(text);
-      await agent.waitForIdle();
-    } catch (e) {
-      const outTok = currentOutputTokens();
-      if (opts.signal?.aborted) return { ok: false, output: "", outputTokens: outTok, aborted: true, error: "已中止" };
-      if (outlierTriggered) return { ok: false, output: "", outputTokens: outTok, outlier: outlierTriggered, error: "同侪消耗离群" };
-      return { ok: false, output: "", outputTokens: outTok, error: e instanceof Error ? e.message : String(e) };
-    } finally {
-      unsubProbe();
-      if (timer) clearTimeout(timer);
-      opts.signal?.removeEventListener("abort", onAbort);
-    }
-    const outTok = currentOutputTokens();
-    if (opts.signal?.aborted) return { ok: false, output: "", outputTokens: outTok, aborted: true, error: "已中止" };
-    if (outlierTriggered) return { ok: false, output: "", outputTokens: outTok, outlier: outlierTriggered, error: "同侪消耗离群" };
-    if (timedOut) return { ok: false, output: "", outputTokens: outTok, error: `单次尝试超时（${opts.timeoutMs}ms）` };
-    const fresh = agent.messages.slice(before) as Array<{ role?: string; stopReason?: string; errorMessage?: string }>;
-    const last = [...fresh].reverse().find((m) => m.role === "assistant");
-    if (!last) return { ok: false, output: "", outputTokens: outTok, error: "模型没有回复" };
-    if (last.stopReason === "error") return { ok: false, output: "", outputTokens: outTok, error: last.errorMessage || "模型返回错误" };
-    if (last.stopReason === "aborted") return { ok: false, output: "", outputTokens: outTok, aborted: true, error: "已中止" };
-    return { ok: true, output: agent.getLastAssistantText() ?? "", outputTokens: outTok };
   }
 
   /** 切换会话当前挂载的角色配置（若角色变更且空闲，先释放旧 pi 实例以便下次按新工具集重建） */

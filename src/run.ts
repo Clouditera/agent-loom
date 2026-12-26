@@ -14,6 +14,7 @@ import { getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { AgentBook } from "./agents.ts";
 import { ArtifactStore, type AttachInput, type CreateInput, type UpdateInput } from "./artifacts.ts";
+import { isDeterministicModelError, resolveRecoveryPolicy, type RecoveryPolicy } from "./recovery.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { acquireAll, Capacity, normalizeNeeds, PoolGate, type Permit } from "./sched.ts";
 import { DEFAULT_SUMMARY_PROMPT, OUTLIER_CONTINUATION_PROMPT, type EntryLike } from "./serialize.ts";
@@ -67,8 +68,12 @@ export interface RunOptions {
   summaryCapacity?: string;
   /** 文件钩子：agent 用 write/edit 写进这些目录的文件自动登记成产物 */
   trackFiles?: TrackFiles[];
-  /** 透传给 pi 的 SettingsManager.inMemory（默认开启 pi 自身的瞬时错误重试与上下文压缩） */
+  /** 透传给 pi 的 SettingsManager.inMemory（默认关闭 pi 内置网络重试以交由模型中心统一控流，保留上下文压缩） */
   piSettings?: Record<string, unknown>;
+  /** L3 语义恢复策略（stopReason=length 截断续推、仅思考空转催促与会话总上限） */
+  recovery?: Partial<RecoveryPolicy>;
+  /** L4 Pool 外层重跑的退避毫秒数（默认 3000ms，测试可设 0） */
+  retryBackoffMs?: number;
   /** 全局静默判定的安静窗口（毫秒），默认 1500 */
   quietMs?: number;
   /** 各 agent 的配置（按 agent 名）；工作流用 run.agents(specs) 取到角色与容量 */
@@ -178,6 +183,8 @@ export class Run {
   private trackFiles: TrackFiles[];
   private readonly agentConfigs: AgentConfigs;
   private piSettings: Record<string, unknown>;
+  private recovery: RecoveryPolicy;
+  /** @internal */ readonly retryBackoffMs: number;
   private quietMs: number;
   private maxContextTokens?: number;
   /** @internal */ readonly pollMs: number;
@@ -206,7 +213,9 @@ export class Run {
     this.summaryCapacity = opts.summaryCapacity;
     this.trackFiles = opts.trackFiles ?? [];
     this.agentConfigs = opts.agents ?? {};
-    this.piSettings = opts.piSettings ?? { compaction: { enabled: true }, retry: { enabled: true, maxRetries: 2 } };
+    this.piSettings = opts.piSettings ?? { compaction: { enabled: true }, retry: { enabled: false } };
+    this.recovery = resolveRecoveryPolicy(opts.recovery);
+    this.retryBackoffMs = Math.max(0, Math.floor(opts.retryBackoffMs ?? DEFAULT_POOL_RETRY_BACKOFF_MS));
     this.quietMs = opts.quietMs ?? 1500;
     this.pollMs = opts.pollMs ?? 1000;
     this.maxContextTokens = opts.maxContextTokens;
@@ -265,6 +274,7 @@ export class Run {
       modelRuntime: runtime,
       artifacts: this.store,
       piSettings: this.piSettings,
+      recovery: this.recovery,
       trackFiles: this.trackFiles,
       emit: (e) => self.emit(e),
       summarize: (text, spec) => self.summarize(text, spec),
@@ -645,11 +655,18 @@ export class Run {
         { systemPrompt: system, messages: [{ role: "user", content: user, timestamp: Date.now() }] },
         { maxTokens, reasoning: reasoning as never, signal: effSignal },
       );
-      if (msg.stopReason !== "error" && msg.stopReason !== "aborted") {
-        return msg.content.filter((c) => c.type === "text").map((c) => (c as { text: string }).text).join("").trim();
-      }
       if (msg.stopReason === "aborted") throw new Error("摘要被中止");
+      if (msg.stopReason !== "error") {
+        const text = msg.content.filter((c) => c.type === "text").map((c) => (c as { text: string }).text).join("").trim();
+        if (msg.stopReason === "length" && !text) {
+          throw new Error("output_truncated: 摘要模型思考耗尽输出上限，未返回正文内容");
+        }
+        return text;
+      }
       last = msg.errorMessage ?? "模型错误";
+      if (isDeterministicModelError(last)) {
+        throw new Error(`摘要模型调用失败：${last}`);
+      }
       if (attempt < maxAttempts) {
         const base = parseRetryAfterMs(last) ?? SUMMARY_RETRY_BASE_MS[attempt - 1] ?? 12_000;
         const waitMs = isTransientSummaryError(last) ? Math.round(base * (0.85 + Math.random() * 0.3)) : 1_000;
@@ -1074,7 +1091,21 @@ export class Pool {
         }
         session.appendCycle({ phase: "end", taskId, attempt, session: session.name, status: "failed", error: r.error });
         lastErr = r.error ?? "未知错误";
-        if (attempt < maxAttempts) run.emit({ type: "task:retry", taskId, pool: this.name, attempt, reason: lastErr });
+        if (r.retryable === false || run.stopping || signal.aborted) {
+          throw new TaskFailed(taskId, attempt, lastErr);
+        }
+        if (attempt < maxAttempts) {
+          run.emit({ type: "task:retry", taskId, pool: this.name, attempt, reason: lastErr });
+          const backoffMs = Math.max(0, Math.floor(opts.retry?.backoffMs ?? run.retryBackoffMs));
+          if (backoffMs > 0) {
+            try {
+              await sleepAbortable(backoffMs, anySignal([signal, run.stopSignal]));
+            } catch {
+              if (signal.aborted) throw new TaskAborted(taskId);
+              throw new TaskFailed(taskId, attempt, lastErr);
+            }
+          }
+        }
         attempt++;
       }
       throw new TaskFailed(taskId, maxAttempts, lastErr);
@@ -1245,6 +1276,7 @@ function anySignal(signals: Array<AbortSignal | undefined>): AbortSignal {
 }
 
 const SUMMARY_PRIORITY = 20;
+const DEFAULT_POOL_RETRY_BACKOFF_MS = 3_000;
 const SUMMARY_RETRY_BASE_MS = [2_000, 5_000, 12_000] as const;
 
 function asciiHeaderValue(value: string): string {

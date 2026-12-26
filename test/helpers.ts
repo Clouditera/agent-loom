@@ -23,7 +23,7 @@ export async function mkRun(name: string, opts: Partial<RunOptions> = {}) {
   const cwd = opts.cwd ?? join(dir, "cwd");
   mkdirSync(cwd, { recursive: true });
   const { runtime, faux } = await fauxRuntime({ dir });
-  const run = await createRun({ workdir: join(dir, "run"), cwd, modelRuntime: runtime, quietMs: 150, pollMs: 50, ...opts });
+  const run = await createRun({ workdir: join(dir, "run"), cwd, modelRuntime: runtime, quietMs: 150, pollMs: 50, retryBackoffMs: 0, ...opts });
   run.capacity("m", { model: "faux/m1", concurrency: 2 });
   return { run, faux, dir, cwd, runtime };
 }

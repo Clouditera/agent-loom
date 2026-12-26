@@ -217,6 +217,8 @@ export type AgentConfigs = Readonly<Record<string, AgentConfig>>;
 export interface RetryPolicy {
   /** 最多尝试几次（含首次）。默认 3 */
   max?: number;
+  /** 重试前退避毫秒数；不填用 Run 的 retryBackoffMs（默认 3000ms） */
+  backoffMs?: number;
   /** 第 2 次起的继续提示词；不填用 SDK 默认 */
   retryPrompt?: (err: string, attempt: number, original: string) => string;
 }
@@ -473,6 +475,7 @@ export type RunEvent =
   | { type: "capacity:release"; capacity: string; tag: string; heldMs: number }
   | { type: "task:start"; taskId: string; pool: string; session: string; attempt: number; label?: string }
   | { type: "task:retry"; taskId: string; pool: string; attempt: number; reason: string }
+  | { type: "session:recovery"; session: string; kind: "length" | "empty_turn"; attempt: number; limit: number }
   | {
       type: "task:outlier-compact";
       taskId: string;

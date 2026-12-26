@@ -15,6 +15,7 @@ export { Capacity } from "./sched.ts";
 export type { Permit } from "./sched.ts";
 export { DEFAULT_SUMMARY_PROMPT, OUTLIER_COMPACTION_PROMPT, OUTLIER_CONTINUATION_PROMPT, serializeSegment } from "./serialize.ts";
 export type { SerializeOptions } from "./serialize.ts";
+export { DEFAULT_RECOVERY_POLICY, isDeterministicModelError, type RecoveryPolicy } from "./recovery.ts";
 export { ArtifactStore } from "./artifacts.ts";
 export type { ArtifactStoreOptions, AttachInput, CreateInput, FieldPatchOp, UpdateInput } from "./artifacts.ts";
 export * from "./types.ts";
