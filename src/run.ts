@@ -133,6 +133,27 @@ interface TaskRecord {
 /** 消费循环里的上下文：代码里写产物时自动带上 "哪个池在处理哪条" */
 const laneCtx = new AsyncLocalStorage<{ pool: string; item: string }>();
 
+/** 当前正在执行的 Pool.run 任务上下文（用于审批挂起时释放容量许可并暂停会话计时） */
+const activeTaskCtx = new AsyncLocalStorage<{
+  session: Session;
+  suspendPermits<T>(fn: () => Promise<T>): Promise<T>;
+}>();
+
+/**
+ * 在人工审批等长时间阻塞期间，临时归还当前任务持有的容量许可并暂停会话超时计时，
+ * 避免阻塞并发子智能体或误触发单轮超时；恢复后以高优先级重新获取许可。
+ */
+export async function suspendActiveTask<T>(fn: () => Promise<T>): Promise<{ value: T; pausedMs: number }> {
+  const ctx = activeTaskCtx.getStore();
+  const startedAt = Date.now();
+  if (!ctx) {
+    const value = await fn();
+    return { value, pausedMs: Math.max(0, Date.now() - startedAt) };
+  }
+  const value = await ctx.session.withClockPaused(() => ctx.suspendPermits(fn));
+  return { value, pausedMs: Math.max(0, Date.now() - startedAt) };
+}
+
 export async function createRun(opts: RunOptions): Promise<Run> {
   const runtime = opts.modelRuntime ?? (await ModelRuntime.create());
   return new Run(opts, runtime);
@@ -809,8 +830,7 @@ export class Pool {
     let releaseSession: (() => void) | undefined;
     let admitted = false;
     let permits: Permit[] = [];
-    let status: "done" | "failed" | "aborted" = "failed";
-    let lastErr = "";
+    const state: { status: "done" | "failed" | "aborted"; lastErr: string } = { status: "failed", lastErr: "" };
     run.inflight++;
     run.taskStarted(rec);
     try {
@@ -818,71 +838,90 @@ export class Pool {
       await this.gate.admit(tag, signal);
       admitted = true;
       permits = await acquireAll(caps, tag, priority, signal);
+      let suspendDepth = 0;
+      const suspendPermits = async <T>(fn: () => Promise<T>): Promise<T> => {
+        if (suspendDepth === 0) {
+          const held = permits;
+          permits = [];
+          for (const p of held) p.release();
+        }
+        suspendDepth += 1;
+        try {
+          return await fn();
+        } finally {
+          suspendDepth -= 1;
+          if (suspendDepth === 0 && !signal.aborted) {
+            permits = await acquireAll(caps, tag, Math.min(1, priority) as Priority, signal);
+          }
+        }
+      };
       // 思考强度：容量上的（外部配置落到那里）优先，角色的只作缺省，否则任务类型写在代码里的档位会盖掉用户配置
       await session.ensureAgent(withPriorityHeader(modelCap.model, priority), modelCap.thinking ?? session.role.thinking ?? "medium");
       session.current = { taskId, attempt: 0, pool: this.name, item: lane?.item, written: [] };
 
-      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        rec.attempt = attempt;
-        session.current.attempt = attempt;
-        const text = attempt === 1 ? this.withHint(prompt, session, opts) : (opts.retry?.retryPrompt ?? defaultRetryPrompt)(lastErr, attempt, prompt);
-        session.appendCycle({ phase: "start", taskId, attempt, session: session.name, label: opts.label, prompt: text.slice(0, 400) });
-        run.emit({ type: "task:start", taskId, pool: this.name, session: session.name, attempt, label: opts.label });
-        const r = await session.promptOnce(text, { signal, timeoutMs: opts.timeoutMs });
-        if (r.ok) {
-          session.appendCycle({ phase: "end", taskId, attempt, session: session.name, status: "done" });
-          status = "done";
-          const written = [...new Set(session.current.written)];
-          return {
-            taskId,
-            sessionId: session.name,
-            output: r.output,
-            attempts: attempt,
-            durationMs: Date.now() - rec.startedAt,
-            artifacts: written.map((id) => run.artifacts.get(id)).filter((a): a is Artifact => !!a),
-          };
-        }
-        if (r.aborted) {
-          session.appendCycle({ phase: "end", taskId, attempt, session: session.name, status: "aborted", error: r.error });
-          status = "aborted";
-          throw new TaskAborted(taskId);
-        }
-        session.appendCycle({ phase: "end", taskId, attempt, session: session.name, status: "failed", error: r.error });
-        lastErr = r.error ?? "未知错误";
-        if (r.retryable === false || run.stopping || signal.aborted) {
-          throw new TaskFailed(taskId, attempt, lastErr);
-        }
-        if (attempt < maxAttempts) {
-          run.emit({ type: "task:retry", taskId, pool: this.name, attempt, reason: lastErr });
-          const backoffMs = Math.max(0, Math.floor(opts.retry?.backoffMs ?? run.retryBackoffMs));
-          if (backoffMs > 0) {
-            try {
-              await sleepAbortable(backoffMs, anySignal([signal, run.stopSignal]));
-            } catch {
-              if (signal.aborted) throw new TaskAborted(taskId);
-              throw new TaskFailed(taskId, attempt, lastErr);
+      return await activeTaskCtx.run({ session, suspendPermits }, async () => {
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          rec.attempt = attempt;
+          session.current!.attempt = attempt;
+          const text = attempt === 1 ? this.withHint(prompt, session, opts) : (opts.retry?.retryPrompt ?? defaultRetryPrompt)(state.lastErr, attempt, prompt);
+          session.appendCycle({ phase: "start", taskId, attempt, session: session.name, label: opts.label, prompt: text.slice(0, 400) });
+          run.emit({ type: "task:start", taskId, pool: this.name, session: session.name, attempt, label: opts.label });
+          const r = await session.promptOnce(text, { signal, timeoutMs: opts.timeoutMs });
+          if (r.ok) {
+            session.appendCycle({ phase: "end", taskId, attempt, session: session.name, status: "done" });
+            state.status = "done";
+            const written = [...new Set(session.current!.written)];
+            return {
+              taskId,
+              sessionId: session.name,
+              output: r.output,
+              attempts: attempt,
+              durationMs: Date.now() - rec.startedAt,
+              artifacts: written.map((id) => run.artifacts.get(id)).filter((a): a is Artifact => !!a),
+            };
+          }
+          if (r.aborted) {
+            session.appendCycle({ phase: "end", taskId, attempt, session: session.name, status: "aborted", error: r.error });
+            state.status = "aborted";
+            throw new TaskAborted(taskId);
+          }
+          session.appendCycle({ phase: "end", taskId, attempt, session: session.name, status: "failed", error: r.error });
+          state.lastErr = r.error ?? "未知错误";
+          if (r.retryable === false || run.stopping || signal.aborted) {
+            throw new TaskFailed(taskId, attempt, state.lastErr);
+          }
+          if (attempt < maxAttempts) {
+            run.emit({ type: "task:retry", taskId, pool: this.name, attempt, reason: state.lastErr });
+            const backoffMs = Math.max(0, Math.floor(opts.retry?.backoffMs ?? run.retryBackoffMs));
+            if (backoffMs > 0) {
+              try {
+                await sleepAbortable(backoffMs, anySignal([signal, run.stopSignal]));
+              } catch {
+                if (signal.aborted) throw new TaskAborted(taskId);
+                throw new TaskFailed(taskId, attempt, state.lastErr);
+              }
             }
           }
         }
-      }
-      throw new TaskFailed(taskId, maxAttempts, lastErr);
+        throw new TaskFailed(taskId, maxAttempts, state.lastErr);
+      });
     } catch (e) {
       if (signal.aborted && !(e instanceof TaskAborted)) {
-        status = "aborted";
+        state.status = "aborted";
         throw new TaskAborted(taskId);
       }
-      if (!(e instanceof TaskFailed) && !(e instanceof TaskAborted)) lastErr = errMsg(e);
+      if (!(e instanceof TaskFailed) && !(e instanceof TaskAborted)) state.lastErr = errMsg(e);
       throw e;
     } finally {
       session.current = undefined;
       for (const p of permits) p.release();
-      if (admitted) this.gate.release(tag, status === "done");
+      if (admitted) this.gate.release(tag, state.status === "done");
       releaseSession?.();
       run.inflight--;
-      rec.status = status;
+      rec.status = state.status;
       rec.endedAt = Date.now();
-      if (status !== "done") rec.error = lastErr;
-      run.emit({ type: "task:end", taskId, pool: this.name, status, attempts: rec.attempt, ms: rec.endedAt - rec.startedAt, error: rec.error });
+      if (state.status !== "done") rec.error = state.lastErr;
+      run.emit({ type: "task:end", taskId, pool: this.name, status: state.status, attempts: rec.attempt, ms: rec.endedAt - rec.startedAt, error: rec.error });
       run.taskEnded(rec);
     }
   }
