@@ -8,7 +8,7 @@
  *   - 引擎扩展表注册（execExtensionSchema / db()）与旧版 artifacts/*.json 一次性自动导入
  */
 
-import { copyFileSync, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type {
@@ -150,16 +150,31 @@ export interface CreateInput {
   onDuplicate?: DuplicatePolicy;
 }
 
+export interface FieldPatchOp {
+  /** set（按路径赋值）| append（数组追加）| upsert（按 match 匹配数组项更新或追加）| remove（按路径或 match 删除） */
+  op: "set" | "append" | "upsert" | "remove";
+  /** 点分字段路径，例如 "checks" 或 "architecture.storage" */
+  path: string;
+  /** set / append / upsert 的值 */
+  value?: unknown;
+  /** upsert / remove 匹配数组元素的键值条件，例如 { id: "c3" } */
+  match?: Record<string, unknown>;
+}
+
 export interface UpdateInput {
   state?: string;
   /** 浅合并进已有字段；值为 null 表示删除该字段 */
   fields?: Record<string, unknown>;
+  /** 复杂字段的结构化局部操作（按顺序执行于 fields 合并之后） */
+  ops?: FieldPatchOp[];
   file?: FileRef;
 }
 
 export interface AttachInput {
   /** 要归档绑定的源文件路径（相对 cwd 或绝对路径） */
   filePath: string;
+  /** 双沙箱模式下由执行沙箱预先读取的原始字节内容（提供时不再访问引擎容器本地 filePath） */
+  content?: Buffer | Uint8Array;
   /** 可选覆盖展示文件名 */
   name?: string;
   kind?: AttachmentKind;
@@ -197,6 +212,96 @@ interface AttachmentRow {
   kind: string;
   description: string;
   created_at: number;
+}
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return Boolean(v && typeof v === "object" && !Array.isArray(v));
+}
+
+function parseFieldPath(raw: string): string[] {
+  const segs = raw.trim().split(".").filter(Boolean);
+  if (segs.length === 0) throw new ArtifactError("ops[].path 不能为空");
+  for (const s of segs) {
+    if (s === "__proto__" || s === "constructor" || s === "prototype") {
+      throw new ArtifactError(`ops[].path 包含非法键名：${s}`);
+    }
+  }
+  return segs;
+}
+
+function resolveParent(root: Record<string, unknown>, segs: string[], createMissing: boolean): Record<string, unknown> | null {
+  let cur: Record<string, unknown> = root;
+  for (let i = 0; i < segs.length - 1; i++) {
+    const key = segs[i]!;
+    const next = cur[key];
+    if (next === undefined || next === null) {
+      if (!createMissing) return null;
+      const obj: Record<string, unknown> = {};
+      cur[key] = obj;
+      cur = obj;
+    } else if (isPlainRecord(next)) {
+      cur = next;
+    } else {
+      throw new ArtifactError(`ops[].path 路径 ${segs.slice(0, i + 1).join(".")} 不是对象，无法继续访问`);
+    }
+  }
+  return cur;
+}
+
+function itemMatches(item: unknown, match: Record<string, unknown>): boolean {
+  if (!isPlainRecord(item)) return false;
+  for (const [k, v] of Object.entries(match)) {
+    if (item[k] !== v) return false;
+  }
+  return true;
+}
+
+function applyFieldOps(fields: Record<string, unknown>, ops: readonly FieldPatchOp[]): void {
+  for (const step of ops) {
+    const segs = parseFieldPath(step.path);
+    const leaf = segs[segs.length - 1]!;
+    if (step.op === "set") {
+      const parent = resolveParent(fields, segs, true)!;
+      parent[leaf] = step.value;
+      continue;
+    }
+    if (step.op === "append") {
+      const parent = resolveParent(fields, segs, true)!;
+      const arr = parent[leaf] === undefined ? (parent[leaf] = []) : parent[leaf];
+      if (!Array.isArray(arr)) throw new ArtifactError(`append 目标 ${step.path} 不是数组`);
+      arr.push(step.value);
+      continue;
+    }
+    if (step.op === "upsert") {
+      if (!isPlainRecord(step.match) || Object.keys(step.match).length === 0) {
+        throw new ArtifactError(`upsert(${step.path}) 需要非空 match 对象，例如 { id: "c1" }`);
+      }
+      const parent = resolveParent(fields, segs, true)!;
+      const arr = parent[leaf] === undefined ? (parent[leaf] = []) : parent[leaf];
+      if (!Array.isArray(arr)) throw new ArtifactError(`upsert 目标 ${step.path} 不是数组`);
+      const idx = arr.findIndex((el) => itemMatches(el, step.match!));
+      if (idx >= 0) {
+        const prev = arr[idx];
+        arr[idx] = isPlainRecord(prev) && isPlainRecord(step.value) ? { ...prev, ...step.match, ...step.value } : step.value;
+      } else {
+        arr.push(isPlainRecord(step.value) ? { ...step.match, ...step.value } : step.value);
+      }
+      continue;
+    }
+    if (step.op === "remove") {
+      const parent = resolveParent(fields, segs, false);
+      if (!parent || !(leaf in parent)) continue;
+      if (isPlainRecord(step.match) && Object.keys(step.match).length > 0) {
+        const arr = parent[leaf];
+        if (!Array.isArray(arr)) throw new ArtifactError(`remove(${step.path}) 带 match 时目标必须是数组`);
+        parent[leaf] = arr.filter((el) => !itemMatches(el, step.match!));
+      } else {
+        delete parent[leaf];
+      }
+      continue;
+    }
+    throw new ArtifactError(`不支持的 patch op：${String((step as { op?: unknown }).op)}`);
+  }
 }
 
 export class ArtifactStore {
@@ -489,7 +594,7 @@ export class ArtifactStore {
       this.recordEvent(id, kind, "create", null, state, source, now);
     });
 
-    this.emit({ type: "artifact:write", id, kind, state, by: source.by });
+    this.emit({ type: "artifact:write", id, kind, state, by: source.by, pool: source.pool, version: 1 });
     this.onWrite();
     return this.get(id)!;
   }
@@ -532,12 +637,15 @@ export class ArtifactStore {
     }
 
     const prevFields = structuredClone(cur.fields);
-    let nextFields: Record<string, unknown> = { ...cur.fields };
+    let nextFields: Record<string, unknown> = structuredClone(cur.fields);
     if (input.fields) {
       for (const [k, v] of Object.entries(input.fields)) {
         if (v === null) delete nextFields[k];
         else nextFields[k] = v;
       }
+    }
+    if (input.ops && input.ops.length > 0) {
+      applyFieldOps(nextFields, input.ops);
     }
     if (spec?.beforeWrite) {
       const normalized = spec.beforeWrite({
@@ -552,7 +660,7 @@ export class ArtifactStore {
       });
       if (normalized) nextFields = normalized;
     }
-    if (input.fields || spec?.beforeWrite) {
+    if (input.fields || (input.ops && input.ops.length > 0) || spec?.beforeWrite) {
       this.checkRequired(cur.kind, spec, nextFields);
     }
 
@@ -604,7 +712,19 @@ export class ArtifactStore {
       this.recordEvent(id, cur.kind, "patch", prev, nextState, source, now);
     });
 
-    this.emit({ type: "artifact:write", id, kind: cur.kind, state: nextState, prev, by: source.by });
+    const changedFields = [...new Set([...Object.keys(prevFields), ...Object.keys(nextFields)])]
+      .filter((key) => JSON.stringify(prevFields[key]) !== JSON.stringify(nextFields[key]));
+    this.emit({
+      type: "artifact:write",
+      id,
+      kind: cur.kind,
+      state: nextState,
+      prev,
+      by: source.by,
+      pool: source.pool,
+      version: nextVersion,
+      ...(changedFields.length > 0 ? { changedFields } : {}),
+    });
     this.onWrite();
     return this.get(id)!;
   }
@@ -619,17 +739,25 @@ export class ArtifactStore {
 
     const rawPath = input.filePath?.trim();
     if (!rawPath) throw new ArtifactError("attach 需要提供 filePath");
-    const absSrc = isAbsolute(rawPath) ? rawPath : resolve(baseDir, rawPath);
-    if (!existsSync(absSrc)) throw new ArtifactError(`附件源文件不存在：${rawPath}`);
-    const st = statSync(absSrc);
-    if (!st.isFile()) throw new ArtifactError(`附件路径不是普通文件：${rawPath}`);
-    if (st.size > MAX_ATTACHMENT_BYTES) {
-      throw new ArtifactError(`附件超过体积上限（${Math.round(MAX_ATTACHMENT_BYTES / 1024 / 1024)} MiB）：${rawPath}`);
+    let buf: Buffer;
+    if (input.content !== undefined) {
+      buf = Buffer.isBuffer(input.content) ? input.content : Buffer.from(input.content);
+      if (buf.length > MAX_ATTACHMENT_BYTES) {
+        throw new ArtifactError(`附件超过体积上限（${Math.round(MAX_ATTACHMENT_BYTES / 1024 / 1024)} MiB）：${rawPath}`);
+      }
+    } else {
+      const absSrc = isAbsolute(rawPath) ? rawPath : resolve(baseDir, rawPath);
+      if (!existsSync(absSrc)) throw new ArtifactError(`附件源文件不存在：${rawPath}`);
+      const st = statSync(absSrc);
+      if (!st.isFile()) throw new ArtifactError(`附件路径不是普通文件：${rawPath}`);
+      if (st.size > MAX_ATTACHMENT_BYTES) {
+        throw new ArtifactError(`附件超过体积上限（${Math.round(MAX_ATTACHMENT_BYTES / 1024 / 1024)} MiB）：${rawPath}`);
+      }
+      buf = readFileSync(absSrc);
     }
 
-    const buf = readFileSync(absSrc);
     const digest = sha256(buf);
-    const displayName = sanitizeFileName(input.name?.trim() || basename(absSrc));
+    const displayName = sanitizeFileName(input.name?.trim() || basename(rawPath));
     const safeDir = fileSafe(artifactId);
     const destDir = join(this.attachmentRoot, "attachments", safeDir);
     ensureDir(destDir);
@@ -645,7 +773,7 @@ export class ArtifactStore {
         absDest = join(destDir, finalName);
       }
     }
-    if (!existsSync(absDest)) copyFileSync(absSrc, absDest);
+    if (!existsSync(absDest)) writeFileSync(absDest, buf);
 
     const relPath = join("attachments", safeDir, finalName).replaceAll("\\", "/");
     const mimeType = MIME_BY_EXT[extname(finalName).toLowerCase()] ?? "application/octet-stream";
@@ -665,7 +793,17 @@ export class ArtifactStore {
       this.recordEvent(artifactId, row.kind, "attach", row.state, row.state, source, now);
     });
 
-    this.emit({ type: "artifact:attach", id: artifactId, attachmentId: id, name: displayName, relPath, by: source.by });
+    this.emit({
+      type: "artifact:attach",
+      id: artifactId,
+      attachmentId: id,
+      name: displayName,
+      relPath,
+      kind: attKind,
+      sizeBytes: buf.length,
+      by: source.by,
+      pool: source.pool,
+    });
     this.onWrite();
     return { id, artifactId, name: displayName, relPath, mimeType, sizeBytes: buf.length, sha256: digest, kind: attKind, description, createdAt: now };
   }
