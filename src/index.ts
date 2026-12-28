@@ -6,7 +6,7 @@
  *   ③ 可靠运行 同目录续跑 / step 串行记账 / 任务内重试 / 全局静默收工 / state.json 观测
  */
 
-export { createRun, Run, Pool } from "./run.ts";
+export { createRun, Run, Pool, suspendActiveTask } from "./run.ts";
 export type { RunOptions, ConsumeOptions, ConsumeContext, ConsumeReport } from "./run.ts";
 export { AgentBook, UnknownAgentError, type ResolvedAgent } from "./agents.ts";
 export { Session, DIGEST_KIND } from "./session.ts";

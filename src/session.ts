@@ -115,6 +115,9 @@ export class Session {
   private pendingArgs = new Map<string, Record<string, unknown>>();
   private firedWatermarks = new Set<number>();
   private recoveryCount = 0;
+  private clockPauseDepth = 0;
+  private clockPauseStartedAt = 0;
+  private clockCtl?: { pause(): void; resume(pausedMs: number): void };
 
   private constructor(host: SessionHost, name: string, role: AgentRole, file: string, parent?: string) {
     this.host = host;
@@ -461,6 +464,24 @@ export class Session {
     return this.sm.appendCustomEntry(CYCLE_TYPE, data);
   }
 
+  /** 等待人工审批等外部阻塞期间暂停本会话 promptOnce 计时器，恢复后按实际等待时长顺延截止时间 */
+  async withClockPaused<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.clockPauseDepth === 0) {
+      this.clockPauseStartedAt = Date.now();
+      this.clockCtl?.pause();
+    }
+    this.clockPauseDepth += 1;
+    try {
+      return await fn();
+    } finally {
+      this.clockPauseDepth -= 1;
+      if (this.clockPauseDepth === 0) {
+        const pausedMs = Math.max(0, Date.now() - this.clockPauseStartedAt);
+        this.clockCtl?.resume(pausedMs);
+      }
+    }
+  }
+
   /** @internal 截取当前会话在本次任务启动前的可继承条目快照（供离群重置时回退到任务前基线） */
   snapshotPreTaskEntries(): EntryLike[] {
     return this.branch().filter(isRawCopyable).map((e) => structuredClone(e));
@@ -596,7 +617,7 @@ export class Session {
     let lengthAttempts = 0;
     let emptyAttempts = 0;
     let anyToolActivity = false;
-    const deadline = opts.timeoutMs && opts.timeoutMs > 0 ? Date.now() + opts.timeoutMs : undefined;
+    let deadline = opts.timeoutMs && opts.timeoutMs > 0 ? Date.now() + opts.timeoutMs : undefined;
 
     let completedOutputTokens = 0;
     let inFlightChars = 0;
@@ -685,18 +706,40 @@ export class Session {
 
       const onAbort = () => void agent.abort();
       opts.signal?.addEventListener("abort", onAbort, { once: true });
-      const remainingMs = deadline !== undefined ? deadline - Date.now() : undefined;
-      if (remainingMs !== undefined) {
+      const clearClock = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+      };
+      const armClock = (): boolean => {
+        clearClock();
+        if (deadline === undefined) return true;
+        const remainingMs = deadline - Date.now();
         if (remainingMs <= 0) {
-          unsubProbe();
-          opts.signal?.removeEventListener("abort", onAbort);
-          return { ok: false, output: "", outputTokens: currentOutputTokens(), error: `单次尝试超时（${opts.timeoutMs}ms）`, retryable: true };
+          timedOut = true;
+          void agent.abort();
+          return false;
         }
         timer = setTimeout(() => {
           timedOut = true;
           void agent.abort();
         }, remainingMs);
+        return true;
+      };
+      if (deadline !== undefined && deadline - Date.now() <= 0) {
+        unsubProbe();
+        opts.signal?.removeEventListener("abort", onAbort);
+        return { ok: false, output: "", outputTokens: currentOutputTokens(), error: `单次尝试超时（${opts.timeoutMs}ms）`, retryable: true };
       }
+      if (this.clockPauseDepth === 0) armClock();
+      this.clockCtl = {
+        pause: () => clearClock(),
+        resume: (pausedMs) => {
+          if (deadline !== undefined) deadline += pausedMs;
+          armClock();
+        },
+      };
       try {
         await agent.prompt(currentPrompt);
         await agent.waitForIdle();
@@ -707,8 +750,9 @@ export class Session {
         const msg = e instanceof Error ? e.message : String(e);
         return { ok: false, output: "", outputTokens: outTok, error: msg, retryable: !isDeterministicModelError(msg) };
       } finally {
+        this.clockCtl = undefined;
         unsubProbe();
-        if (timer) clearTimeout(timer);
+        clearClock();
         opts.signal?.removeEventListener("abort", onAbort);
       }
       const outTok = currentOutputTokens();
